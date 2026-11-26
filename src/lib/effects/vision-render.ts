@@ -32,6 +32,7 @@
  */
 import type { VisionDraw } from './types'
 import { hash01, hashInt, hashString, valueNoise } from './overlay-render'
+import { visBoxBlur, visDirectionalBlur, visRadialBlur, visCameraBlur, visBilateral, visSharpness, visUnsharp, visLensFlare, visLightning, visGrid, visRamp, visNoiseGen, visDustScratches, visDeblock, visCornerPin, visMagnify, visSpherize, visTwirl, visWaveWarp, visTurbulent, visTiltShift, visLeaveColor, visChangeColor } from './vision-kernels'
 
 /* ------------------------------------------------------------------ */
 /* Small helpers                                                       */
@@ -156,6 +157,9 @@ interface VisionJob {
   baseComposite: GlobalCompositeOperation
 }
 
+export type { VisionJob }
+export { slots }
+
 /**
  * Draw one vision-processed frame. Never throws. All canvas state
  * (alpha, composite, filter, image smoothing) is restored before returning.
@@ -244,6 +248,75 @@ export function drawVisionFrame(
         break
       case 'edges':
         visEdges(job, draw)
+        break
+      case 'boxBlur':
+        visBoxBlur(job, draw)
+        break
+      case 'directionalBlur':
+        visDirectionalBlur(job, draw)
+        break
+      case 'radialBlur':
+        visRadialBlur(job, draw)
+        break
+      case 'cameraBlur':
+        visCameraBlur(job, draw)
+        break
+      case 'bilateral':
+        visBilateral(job, draw)
+        break
+      case 'sharpness':
+        visSharpness(job, draw)
+        break
+      case 'unsharp':
+        visUnsharp(job, draw)
+        break
+      case 'lensFlare':
+        visLensFlare(job, draw)
+        break
+      case 'lightning':
+        visLightning(job, draw)
+        break
+      case 'grid':
+        visGrid(job, draw)
+        break
+      case 'ramp':
+        visRamp(job, draw)
+        break
+      case 'noiseGen':
+        visNoiseGen(job, draw)
+        break
+      case 'dustScratches':
+        visDustScratches(job, draw)
+        break
+      case 'deblock':
+        visDeblock(job, draw)
+        break
+      case 'cornerPin':
+        visCornerPin(job, draw)
+        break
+      case 'magnify':
+        visMagnify(job, draw)
+        break
+      case 'spherize':
+        visSpherize(job, draw)
+        break
+      case 'twirl':
+        visTwirl(job, draw)
+        break
+      case 'waveWarp':
+        visWaveWarp(job, draw)
+        break
+      case 'turbulent':
+        visTurbulent(job, draw)
+        break
+      case 'tiltShift':
+        visTiltShift(job, draw)
+        break
+      case 'leaveColor':
+        visLeaveColor(job, draw)
+        break
+      case 'changeColor':
+        visChangeColor(job, draw)
         break
       default:
         // unknown runtime kind — plain content, never blank

@@ -287,6 +287,34 @@ export type VisionDraw =
   | { kind: 'threshold'; level: number }
   | { kind: 'tritone'; shadows: string; mids: string; highs: string }
   | { kind: 'edges'; strength: number; invert: boolean }
+  // post-v1.1.0 filters batch — blur & sharpen
+  | { kind: 'boxBlur'; px: number; iterations: number }
+  | { kind: 'directionalBlur'; angle: number; len: number }
+  | { kind: 'radialBlur'; mode: 'spin' | 'zoom'; amount: number }
+  | { kind: 'cameraBlur'; px: number }
+  | { kind: 'bilateral'; px: number }
+  | { kind: 'sharpness'; amount: number }
+  | { kind: 'unsharp'; radius: number; amount: number; threshold: number }
+  // generate
+  | { kind: 'lensFlare'; x: number; y: number; hue: number }
+  | { kind: 'lightning'; bolts: number; hue: number }
+  | { kind: 'grid'; size: number; color: string; thickness: number }
+  | { kind: 'ramp'; from: string; to: string; angle: number; blend: number; blendMode: 'overlay' | 'normal' }
+  | { kind: 'noiseGen'; density: number; mono: boolean }
+  // distort & warp
+  | { kind: 'dustScratches'; radius: number; threshold: number }
+  | { kind: 'deblock'; amount: number }
+  | { kind: 'cornerPin'; preset: 'skewLeft' | 'skewRight' | 'keystoneUp' | 'billboard' }
+  | { kind: 'magnify'; x: number; y: number; radius: number; zoom: number }
+  | { kind: 'spherize'; amount: number }
+  | { kind: 'twirl'; angle: number }
+  | { kind: 'waveWarp'; amp: number; wavelength: number; speed: number }
+  | { kind: 'turbulent'; amount: number; scale: number }
+  // stylize
+  | { kind: 'tiltShift'; band: number; blurPx: number }
+  // color effects
+  | { kind: 'leaveColor'; hue: number; tolerance: number }
+  | { kind: 'changeColor'; fromHue: number; toHue: number; tolerance: number }
 
 export interface VisionEffect {
   id: string

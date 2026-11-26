@@ -461,7 +461,281 @@ function buildPoster(): VisionEffect[] {
   })
 }
 
-/* ---------------- assembly (10 × 6 = 60) ---------------- */
+/* ---------------- post-v1.1.0 filters batch — 22 new kernel families ---------------- */
+
+/* Blur & sharpen */
+const BLUR_SPEC: Array<{ label: string; px: number; it: number; intensity: number; tags: string[] }> = [
+  { label: 'Light Soften', px: 4, it: 2, intensity: 0.45, tags: ['subtle'] },
+  { label: 'Creamy Depth', px: 9, it: 3, intensity: 0.65, tags: ['medium'] },
+  { label: 'Heavy Stack', px: 16, it: 3, intensity: 0.85, tags: ['heavy'] },
+]
+function buildBoxBlur(): VisionEffect[] {
+  return BLUR_SPEC.map((v) =>
+    mk('boxblur', 'Box Blur', `Box Blur · ${v.label}`, '▮', { kind: 'boxBlur', px: v.px, iterations: v.it }, v.intensity,
+      `linear-gradient(135deg, #64748b, #cbd5e1)`, ['fast', ...v.tags])
+  )
+}
+
+const DIR_SPEC: Array<{ label: string; angle: number; len: number; intensity: number }> = [
+  { label: 'Speed 0°', angle: 0, len: 14, intensity: 0.7 },
+  { label: 'Speed 90°', angle: Math.PI / 2, len: 12, intensity: 0.68 },
+  { label: 'Diagonal Drag', angle: Math.PI / 4, len: 18, intensity: 0.8 },
+]
+function buildDirectionalBlur(): VisionEffect[] {
+  return DIR_SPEC.map((v) =>
+    mk('dirblur', 'Directional Blur', `Directional Blur · ${v.label}`, '➡', { kind: 'directionalBlur', angle: v.angle, len: v.len }, v.intensity,
+      `repeating-linear-gradient(45deg, #94a3b8 0 6px, #475569 6px 12px)`, ['motion', 'streak'])
+  )
+}
+
+const RAD_SPEC: Array<{ label: string; mode: 'spin' | 'zoom'; amount: number; intensity: number }> = [
+  { label: 'Spin Whirl', mode: 'spin', amount: 0.55, intensity: 0.75 },
+  { label: 'Zoom Burst', mode: 'zoom', amount: 0.6, intensity: 0.78 },
+  { label: 'Mild Vortex', mode: 'spin', amount: 0.3, intensity: 0.55 },
+]
+function buildRadialBlur(): VisionEffect[] {
+  return RAD_SPEC.map((v) =>
+    mk('radialblur', 'Radial Blur', `Radial Blur · ${v.label}`, '🌀', { kind: 'radialBlur', mode: v.mode, amount: v.amount }, v.intensity,
+      `radial-gradient(circle, #e2e8f0 20%, #475569 70%)`, [v.mode])
+  )
+}
+
+const CAM_SPEC: Array<{ label: string; px: number; intensity: number }> = [
+  { label: 'F/2 Dream', px: 4, intensity: 0.5 },
+  { label: 'Wide Open', px: 7, intensity: 0.68 },
+  { label: 'Milk Glass', px: 11, intensity: 0.85 },
+]
+function buildCameraBlur(): VisionEffect[] {
+  return CAM_SPEC.map((v) =>
+    mk('camblur', 'Camera Blur', `Camera Blur · ${v.label}`, '📷', { kind: 'cameraBlur', px: v.px }, v.intensity,
+      `radial-gradient(circle at 40% 40%, rgba(255,255,255,0.4), transparent 55%), linear-gradient(135deg, #1e293b, #94a3b8)`, ['lens', 'defocus'])
+  )
+}
+
+const BIL_SPEC: Array<{ label: string; px: number; intensity: number }> = [
+  { label: 'Skin Soft', px: 2, intensity: 0.5 },
+  { label: 'Oil Smooth', px: 3, intensity: 0.72 },
+]
+function buildBilateral(): VisionEffect[] {
+  return BIL_SPEC.map((v) =>
+    mk('bilateral', 'Bilateral Blur', `Bilateral Blur · ${v.label}`, '🫧', { kind: 'bilateral', px: v.px }, v.intensity,
+      `linear-gradient(135deg, #0f172a 40%, #f1f5f9 40%)`, ['edge-preserving'])
+  )
+}
+
+function buildSharpness(): VisionEffect[] {
+  return [
+    { label: 'Crisp', amount: 0.45, intensity: 0.6 },
+    { label: 'Punchy', amount: 0.8, intensity: 0.85 },
+  ].map((v) =>
+    mk('sharp', 'Sharpness', `Sharpness · ${v.label}`, '🔺', { kind: 'sharpness', amount: v.amount }, v.intensity,
+      `conic-gradient(from 45deg at 50% 50%, #64748b 0 25%, #f8fafc 0 50%, #64748b 0 75%, #f8fafc 0)`, ['detail'])
+  )
+}
+
+const UNSHARP_SPEC: Array<{ label: string; radius: number; amount: number; threshold: number; intensity: number }> = [
+  { label: 'Fine Detail', radius: 2, amount: 0.7, threshold: 2, intensity: 0.6 },
+  { label: 'Halation Cut', radius: 5, amount: 0.9, threshold: 4, intensity: 0.78 },
+]
+function buildUnsharp(): VisionEffect[] {
+  return UNSHARP_SPEC.map((v) =>
+    mk('unsharp', 'Unsharp Mask', `Unsharp Mask · ${v.label}`, '🧿', { kind: 'unsharp', radius: v.radius, amount: v.amount, threshold: v.threshold }, v.intensity,
+      `radial-gradient(circle at 50% 50%, #f8fafc 12%, #334155 60%)`, ['radius', 'threshold'])
+  )
+}
+
+/* Generate */
+const FLARE_SPEC: Array<{ label: string; x: number; y: number; hue: number; intensity: number }> = [
+  { label: 'Golden Hour', x: 0.74, y: 0.26, hue: 38, intensity: 0.7 },
+  { label: 'Anamorphic Blue', x: 0.3, y: 0.62, hue: 205, intensity: 0.72 },
+  { label: 'Ember Glint', x: 0.58, y: 0.4, hue: 14, intensity: 0.62 },
+]
+function buildLensFlare(): VisionEffect[] {
+  return FLARE_SPEC.map((v) =>
+    mk('flare', 'Lens Flare', `Lens Flare · ${v.label}`, '🔆', { kind: 'lensFlare', x: v.x, y: v.y, hue: v.hue }, v.intensity,
+      `linear-gradient(90deg, transparent, hsla(${v.hue},90%,70%,0.8), transparent)`, ['streak', 'ghosts'])
+  )
+}
+
+const LIGHT_SPEC: Array<{ label: string; bolts: number; hue: number; intensity: number }> = [
+  { label: 'Single Strike', bolts: 1, hue: 210, intensity: 0.8 },
+  { label: 'Storm Cell', bolts: 3, hue: 195, intensity: 0.9 },
+  { label: 'Plasma Arc', bolts: 2, hue: 285, intensity: 0.85 },
+]
+function buildLightning(): VisionEffect[] {
+  return LIGHT_SPEC.map((v) =>
+    mk('lightning', 'Lightning', `Lightning · ${v.label}`, '⚡', { kind: 'lightning', bolts: v.bolts, hue: v.hue }, v.intensity,
+      `linear-gradient(180deg, #0f172a 60%, hsla(${v.hue},90%,70%,0.85) 85%)`, ['procedural', 'flash'])
+  )
+}
+
+const GRID_SPEC: Array<{ label: string; size: number; color: string; thickness: number; intensity: number }> = [
+  { label: 'Rule of Thirds', size: 64, color: '#ffffff', thickness: 1, intensity: 0.5 },
+  { label: 'Blueprint', size: 40, color: '#7dd3fc', thickness: 1, intensity: 0.6 },
+  { label: 'Graph Paper', size: 24, color: '#a3e635', thickness: 2, intensity: 0.7 },
+]
+function buildGrid(): VisionEffect[] {
+  return GRID_SPEC.map((v) =>
+    mk('grid', 'Grid Generator', `Grid · ${v.label}`, '▦', { kind: 'grid', size: v.size, color: v.color, thickness: v.thickness }, v.intensity,
+      `repeating-linear-gradient(0deg, ${v.color}33 0 1px, transparent 1px 8px), repeating-linear-gradient(90deg, ${v.color}33 0 1px, transparent 1px 8px)`, ['overlay'])
+  )
+}
+
+const RAMP_SPEC: Array<{ label: string; from: string; to: string; angle: number; blend: number; blendMode: 'overlay' | 'normal'; intensity: number }> = [
+  { label: 'Sunset Tint', from: '#7c2d12', to: '#fbbf24', angle: 90, blend: 0.65, blendMode: 'overlay', intensity: 0.7 },
+  { label: 'Teal-Orange Grade', from: '#0e7490', to: '#f97316', angle: 45, blend: 0.55, blendMode: 'overlay', intensity: 0.72 },
+  { label: 'Backdrop Wash', from: '#1e1b4b', to: '#f5f5f5', angle: 120, blend: 0.9, blendMode: 'normal', intensity: 0.85 },
+]
+function buildRamp(): VisionEffect[] {
+  return RAMP_SPEC.map((v) =>
+    mk('ramp', 'Ramp', `Ramp · ${v.label}`, '🌅', { kind: 'ramp', from: v.from, to: v.to, angle: v.angle, blend: v.blend, blendMode: v.blendMode }, v.intensity,
+      `linear-gradient(${v.angle}deg, ${v.from}, ${v.to})`, ['gradient'])
+  )
+}
+
+const NOISE_SPEC: Array<{ label: string; density: number; mono: boolean; intensity: number }> = [
+  { label: 'Film Static', density: 0.18, mono: true, intensity: 0.6 },
+  { label: 'TV Snow', density: 0.5, mono: true, intensity: 0.85 },
+  { label: 'Data Storm', density: 0.35, mono: false, intensity: 0.8 },
+]
+function buildNoiseGen(): VisionEffect[] {
+  return NOISE_SPEC.map((v) =>
+    mk('noisegen', 'Noise Generator', `Noise · ${v.label}`, '📶', { kind: 'noiseGen', density: v.density, mono: v.mono }, v.intensity,
+      `repeating-conic-gradient(#111 0% 25%, #eee 0% 50%) 0 0/6px 6px`, ['mattes', 'texture'])
+  )
+}
+
+/* Distort & warp */
+const DUST_SPEC: Array<{ label: string; radius: number; threshold: number; intensity: number }> = [
+  { label: 'Gentle Clean', radius: 1, threshold: 34, intensity: 0.55 },
+  { label: 'Archival Rescue', radius: 2, threshold: 26, intensity: 0.85 },
+]
+function buildDust(): VisionEffect[] {
+  return DUST_SPEC.map((v) =>
+    mk('dust', 'Dust & Scratches', `Dust & Scratches · ${v.label}`, '🧹', { kind: 'dustScratches', radius: v.radius, threshold: v.threshold }, v.intensity,
+      `linear-gradient(135deg, #292524 55%, #fef3c7 55%)`, ['median', 'restore'])
+  )
+}
+
+const DEBLOCK_SPEC: Array<{ label: string; amount: number; intensity: number }> = [
+  { label: 'Light Cleanup', amount: 0.45, intensity: 0.5 },
+  { label: 'Deep Debloc', amount: 0.8, intensity: 0.8 },
+]
+function buildDeblock(): VisionEffect[] {
+  return DEBLOCK_SPEC.map((v) =>
+    mk('deblock', 'Artifact Removal', `Artifact Removal · ${v.label}`, '🧼', { kind: 'deblock', amount: v.amount }, v.intensity,
+      `repeating-linear-gradient(90deg, #1f2937 0 8px, #374151 8px 16px)`, ['compression', 'blocking'])
+  )
+}
+
+const PIN_SPEC: Array<{ label: string; preset: 'skewLeft' | 'skewRight' | 'keystoneUp' | 'billboard'; intensity: number }> = [
+  { label: 'Skew Left', preset: 'skewLeft', intensity: 0.8 },
+  { label: 'Skew Right', preset: 'skewRight', intensity: 0.8 },
+  { label: 'Keystone Up', preset: 'keystoneUp', intensity: 0.8 },
+  { label: 'Billboard', preset: 'billboard', intensity: 0.85 },
+]
+function buildCornerPin(): VisionEffect[] {
+  return PIN_SPEC.map((v) =>
+    mk('cornerpin', 'Corner Pin', `Corner Pin · ${v.label}`, '📌', { kind: 'cornerPin', preset: v.preset }, v.intensity,
+      `linear-gradient(115deg, #312e81 30%, #c7d2fe 30% 70%, #312e81 70%)`, ['perspective', 'screen-replace'])
+  )
+}
+
+const MAGNIFY_SPEC: Array<{ label: string; x: number; y: number; zoom: number; intensity: number }> = [
+  { label: 'Center Loupe', x: 0.5, y: 0.45, zoom: 1.6, intensity: 0.7 },
+  { label: 'Corner Inspection', x: 0.78, y: 0.3, zoom: 2.2, intensity: 0.8 },
+]
+function buildMagnify(): VisionEffect[] {
+  return MAGNIFY_SPEC.map((v) =>
+    mk('magnify', 'Magnify', `Magnify · ${v.label}`, '🔍', { kind: 'magnify', x: v.x, y: v.y, radius: 0.22, zoom: v.zoom }, v.intensity,
+      `radial-gradient(circle at 50% 45%, #fefce8 20%, transparent 30%), linear-gradient(135deg, #3f3f46, #d4d4d8)`, ['loupe'])
+  )
+}
+
+const SPH_SPEC: Array<{ label: string; amount: number; intensity: number }> = [
+  { label: 'Bubble Bulge', amount: 0.5, intensity: 0.65 },
+  { label: 'Fisheye Dome', amount: 0.85, intensity: 0.85 },
+]
+function buildSpherize(): VisionEffect[] {
+  return SPH_SPEC.map((v) =>
+    mk('spherize', 'Spherize', `Spherize · ${v.label}`, '🔮', { kind: 'spherize', amount: v.amount }, v.intensity,
+      `radial-gradient(circle at 45% 40%, rgba(255,255,255,0.5) 8%, rgba(164,63,255,0.5) 40%, #1e1b4b 75%)`, ['bulge'])
+  )
+}
+
+const TWIRL_SPEC: Array<{ label: string; angle: number; intensity: number }> = [
+  { label: 'Soft Vortex', angle: 1.6, intensity: 0.6 },
+  { label: 'Hypno Twist', angle: 3.4, intensity: 0.9 },
+]
+function buildTwirl(): VisionEffect[] {
+  return TWIRL_SPEC.map((v) =>
+    mk('twirl', 'Twirl', `Twirl · ${v.label}`, '🌪️', { kind: 'twirl', angle: v.angle }, v.intensity,
+      `conic-gradient(from 0deg, #f43f5e, #fbbf24, #22d3ee, #f43f5e)`, ['swirl'])
+  )
+}
+
+const WAVE_SPEC: Array<{ label: string; amp: number; wavelength: number; speed: number; intensity: number }> = [
+  { label: 'Flag Breeze', amp: 8, wavelength: 110, speed: 1.2, intensity: 0.6 },
+  { label: 'Water Ripple', amp: 16, wavelength: 70, speed: 2.2, intensity: 0.8 },
+  { label: 'Jelly Wobble', amp: 26, wavelength: 140, speed: 1.6, intensity: 0.9 },
+]
+function buildWaveWarp(): VisionEffect[] {
+  return WAVE_SPEC.map((v) =>
+    mk('wavewarp', 'Wave Warp', `Wave Warp · ${v.label}`, '🌊', { kind: 'waveWarp', amp: v.amp, wavelength: v.wavelength, speed: v.speed }, v.intensity,
+      `repeating-linear-gradient(0deg, #0ea5e9 0 8px, #155e75 8px 16px)`, ['animated'])
+  )
+}
+
+const TURB_SPEC: Array<{ label: string; amount: number; scale: number; intensity: number }> = [
+  { label: 'Heat Shimmer', amount: 6, scale: 0.03, intensity: 0.55 },
+  { label: 'Water Wobble', amount: 14, scale: 0.05, intensity: 0.75 },
+  { label: 'Reality Glitch', amount: 26, scale: 0.09, intensity: 0.9 },
+]
+function buildTurbulent(): VisionEffect[] {
+  return TURB_SPEC.map((v) =>
+    mk('turbulent', 'Turbulent Displace', `Turbulent · ${v.label}`, '♨️', { kind: 'turbulent', amount: v.amount, scale: v.scale }, v.intensity,
+      `radial-gradient(circle at 30% 30%, rgba(251,146,60,0.5), transparent 50%), linear-gradient(135deg, #172554, #7c2d12)`, ['fractal', 'heat'])
+  )
+}
+
+/* Stylize */
+const TILT_SPEC: Array<{ label: string; band: number; blurPx: number; intensity: number }> = [
+  { label: 'Miniature City', band: 0.22, blurPx: 16, intensity: 0.8 },
+  { label: 'Portrait Focus', band: 0.38, blurPx: 10, intensity: 0.6 },
+]
+function buildTiltShift(): VisionEffect[] {
+  return TILT_SPEC.map((v) =>
+    mk('tiltshift', 'Tilt-Shift', `Tilt-Shift · ${v.label}`, '🪄', { kind: 'tiltShift', band: v.band, blurPx: v.blurPx }, v.intensity,
+      `linear-gradient(180deg, #94a3b8, #f8fafc 40%, #f8fafc 60%, #94a3b8)`, ['gradient-blur', 'focus'])
+  )
+}
+
+/* Color effects */
+const LEAVE_SPEC: Array<{ label: string; hue: number; tolerance: number; intensity: number }> = [
+  { label: 'Keep the Grass', hue: 120, tolerance: 45, intensity: 0.85 },
+  { label: 'Sin City Red', hue: 0, tolerance: 38, intensity: 0.9 },
+  { label: 'Golden Road', hue: 40, tolerance: 40, intensity: 0.8 },
+]
+function buildLeaveColor(): VisionEffect[] {
+  return LEAVE_SPEC.map((v) =>
+    mk('leavecolor', 'Leave Color', `Leave Color · ${v.label}`, '🎯', { kind: 'leaveColor', hue: v.hue, tolerance: v.tolerance }, v.intensity,
+      `linear-gradient(135deg, #171717 60%, hsl(${v.hue}, 80%, 55%) 60%)`, ['desaturate', 'selective'])
+  )
+}
+
+const CHANGE_SPEC: Array<{ label: string; fromHue: number; toHue: number; tolerance: number; intensity: number }> = [
+  { label: 'Grass to Emerald', fromHue: 120, toHue: 160, tolerance: 40, intensity: 0.8 },
+  { label: 'Red Car to Cyan', fromHue: 0, toHue: 190, tolerance: 35, intensity: 0.85 },
+  { label: 'Sky to Dusk', fromHue: 210, toHue: 280, tolerance: 42, intensity: 0.75 },
+]
+function buildChangeColor(): VisionEffect[] {
+  return CHANGE_SPEC.map((v) =>
+    mk('changecolor', 'Change Color', `Change Color · ${v.label}`, '🎨', { kind: 'changeColor', fromHue: v.fromHue, toHue: v.toHue, tolerance: v.tolerance }, v.intensity,
+      `linear-gradient(90deg, hsl(${v.fromHue}, 80%, 55%) 40%, hsl(${v.toHue}, 80%, 55%) 40%)`, ['hue-shift'])
+  )
+}
+
+/* ---------------- assembly ---------------- */
 
 export const VISION_EFFECTS: VisionEffect[] = [
   ...buildPixelate(),
@@ -479,4 +753,28 @@ export const VISION_EFFECTS: VisionEffect[] = [
   ...buildThreshold(),
   ...buildTritone(),
   ...buildEdges(),
+
+  ...buildBoxBlur(),
+  ...buildDirectionalBlur(),
+  ...buildRadialBlur(),
+  ...buildCameraBlur(),
+  ...buildBilateral(),
+  ...buildSharpness(),
+  ...buildUnsharp(),
+  ...buildLensFlare(),
+  ...buildLightning(),
+  ...buildGrid(),
+  ...buildRamp(),
+  ...buildNoiseGen(),
+  ...buildDust(),
+  ...buildDeblock(),
+  ...buildCornerPin(),
+  ...buildMagnify(),
+  ...buildSpherize(),
+  ...buildTwirl(),
+  ...buildWaveWarp(),
+  ...buildTurbulent(),
+  ...buildTiltShift(),
+  ...buildLeaveColor(),
+  ...buildChangeColor(),
 ]
