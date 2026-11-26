@@ -3092,8 +3092,143 @@ function AudioFxSection({ clip }: { clip: Clip }) {
               data-nc-pingpong-switch
             />
           </div>
+          <div className="flex items-center gap-2" data-nc-analog-row>
+            <span className="w-14 shrink-0 text-[11px] text-muted-foreground">Tape</span>
+            <span className="flex-1 text-[10px] text-muted-foreground/75">analog wow + saturation</span>
+            <Switch
+              checked={!!fx.analogDelay}
+              onCheckedChange={(on) => patch({ analogDelay: on }, true)}
+              aria-label="Analog tape delay"
+              data-nc-analog-switch
+            />
+          </div>
+          {!!fx.analogDelay && !!fx.delayPingPong && (
+            <p className="text-[9px] leading-snug text-muted-foreground/75">
+              Ping-pong keeps its digital repeats — tape analog mode owns the mono echo only.
+            </p>
+          )}
         </>
       )}
+
+      {/* Post-v1.1.0 — dynamics & repair batch: limiter, multiband, de-esser,
+          de-hummer, notch, expander, de-reverb */}
+      <div className="space-y-1.5 rounded-lg border border-(--nc-line) bg-(--nc-panel-soft) p-2" data-nc-dynamics>
+        <div className="flex items-center gap-1.5 text-[10px] font-medium text-muted-foreground">
+          <Gauge className="h-3 w-3 shrink-0" />
+          Dynamics &amp; Repair
+        </div>
+        <SliderRow
+          label="Limit"
+          min={-24}
+          max={-0.5}
+          step={0.5}
+          value={fx.limiter && fx.limiter < -0.4 ? fx.limiter : -0.5}
+          onChange={(v) => patch({ limiter: v }, 'limiter')}
+          format={(v) => (v <= -0.5 && !fx.limiter ? 'Off' : `${v.toFixed(1)} dB ceiling`)}
+        />
+        <SliderRow
+          label="Hard Limit"
+          min={-24}
+          max={-0.5}
+          step={0.5}
+          value={fx.hardLimit && fx.hardLimit < -0.4 ? fx.hardLimit : -0.5}
+          onChange={(v) => patch({ hardLimit: v }, 'hard-limit')}
+          format={(v) => (v <= -0.5 && !fx.hardLimit ? 'Off' : `${v.toFixed(1)} dB clamp`)}
+        />
+        <div className="flex items-center gap-2">
+          <span className="w-14 shrink-0 text-[11px] text-muted-foreground">3-Band</span>
+          <span className="flex-1 text-[10px] text-muted-foreground/75">compress lows · mids · highs</span>
+          <Switch
+            checked={!!fx.mbComp}
+            onCheckedChange={(on) => patch({ mbComp: on }, true)}
+            aria-label="Multiband compressor"
+            data-nc-mb-switch
+          />
+        </div>
+        {!!fx.mbComp && (
+          <SliderRow
+            label="MB Amount"
+            min={0}
+            max={1}
+            step={0.05}
+            value={fx.mbAmount ?? 0.5}
+            onChange={(v) => patch({ mbAmount: v }, 'mb')}
+            format={fmtPct}
+          />
+        )}
+        <SliderRow
+          label="De-esser"
+          min={0}
+          max={1}
+          step={0.05}
+          value={fx.deEss ?? 0}
+          onChange={(v) => patch({ deEss: v }, 'de-ess')}
+          format={(v) => (v < 0.005 ? 'Off' : fmtPct(v))}
+        />
+        <div className="flex items-center gap-1.5" data-nc-dehum-row>
+          <span className="w-14 shrink-0 text-[11px] text-muted-foreground">De-Hum</span>
+          <div className="flex flex-1 gap-1">
+            {([0, 50, 60] as const).map((m) => (
+              <button
+                key={m}
+                type="button"
+                data-nc-dehum={m}
+                aria-pressed={(fx.deHum ?? 0) === m}
+                onClick={() => patch({ deHum: m }, true)}
+                className={cn(
+                  'flex-1 rounded-md border px-1 py-1 text-[10px] font-semibold transition-colors',
+                  (fx.deHum ?? 0) === m
+                    ? 'border-white/30 bg-white/10 text-foreground'
+                    : 'border-transparent text-muted-foreground hover:bg-white/5'
+                )}
+              >
+                {m === 0 ? 'Off' : `${m} Hz`}
+              </button>
+            ))}
+          </div>
+        </div>
+        <SliderRow
+          label="Notch"
+          min={0}
+          max={12000}
+          step={10}
+          value={fx.notchFreq ?? 0}
+          onChange={(v) => patch({ notchFreq: v }, 'notch')}
+          format={(v) => (v > 20 ? fmtHz(v) : 'Off')}
+        />
+        {(fx.notchFreq ?? 0) > 20 && (
+          <SliderRow
+            label="Notch Q"
+            min={1}
+            max={30}
+            step={1}
+            value={fx.notchQ ?? 12}
+            onChange={(v) => patch({ notchQ: v }, 'notch-q')}
+            format={(v) => `Q ${v}`}
+          />
+        )}
+        <SliderRow
+          label="Expand"
+          min={0}
+          max={1}
+          step={0.05}
+          value={fx.expander ?? 0}
+          onChange={(v) => patch({ expander: v }, 'expander')}
+          format={(v) => (v < 0.005 ? 'Off' : fmtPct(v))}
+        />
+        <SliderRow
+          label="De-Reverb"
+          min={0}
+          max={1}
+          step={0.05}
+          value={fx.deReverb ?? 0}
+          onChange={(v) => patch({ deReverb: v }, 'de-reverb')}
+          format={(v) => (v < 0.005 ? 'Off' : fmtPct(v))}
+        />
+        <p className="text-[9px] leading-snug text-muted-foreground/75">
+          Limit = tanh soft-knee brickwall · Hard Limit = sample clamp · De-esser splits at 5.4 kHz · De-Hum notches the mains fundamental + 5 harmonics · De-Reverb ducks echo tails (not a blind dereverb).
+        </p>
+      </div>
 
       {/* modulation */}
       <SelectRow

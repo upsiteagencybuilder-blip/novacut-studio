@@ -21,6 +21,7 @@ import { createPitchNode, ensurePitchModule, pitchModuleReady } from './pitch-wo
 import { createFormantNode, ensureFormantModule, formantModuleReady } from './formant-worklet'
 import { createGateNode, ensureGateModule, gateModuleReady } from './gate-worklet'
 import { createDenoiseNode, ensureDenoiseModule, denoiseModuleReady } from './denoise-worklet'
+import { createExpanderNode, ensureExpanderModule, expanderModuleReady } from './expander-worklet'
 
 /* ---------------- chain types + builder (shared with the engine) ---------------- */
 
@@ -44,11 +45,15 @@ export interface ModNodes {
 
 /**
  * Per-clip audio FX chain — stable topology with param-driven bypass.
- * src → pan → eqLow → eqMid → eqHigh → eq10 → hp → lp → comp → gateIn → [gate] →
- * gateSum → denoiseIn → [denoise] → denoiseSum → formantIn → [formant] →
- * formantSum → pitchIn → [pitch] → pitchSum → modIn → [mod] → modOut
+ * src → pan → eqLow → eqMid → eqHigh → eq10 → hp → lp → hum[0..5] → notch →
+ * comp → essIn → (essLo | essHi → essComp) → essSum → mbIn → (mbDry | mbSplit
+ * → mbWet) → mbSum → gateIn → [gate] → gateSum → expIn → [expander] → expSum →
+ * drevIn → [dereverb] → drevSum → denoiseIn → [denoise] → denoiseSum →
+ * formantIn → [formant] → formantSum → pitchIn → [pitch] → pitchSum → modIn →
+ * [mod] → modOut
  * modOut → dry → sum;  modOut → delay → delayWet → sum (feedback loop);
- * modOut → convolver → reverbWet → sum;  sum → gain (playback envelope).
+ * modOut → convolver → reverbWet → sum;
+ * sum → limSoft → limHard → limOut;  limOut → gain (playback envelope).
  */
 export interface AudioFxChain {
   pan: AudioNode
@@ -59,10 +64,39 @@ export interface AudioFxChain {
   eq10: BiquadFilterNode[]
   hp: BiquadFilterNode
   lp: BiquadFilterNode
+  /** de-hummer — 6 notch biquads (allpass = transparent until a mains mode is picked) */
+  hum: BiquadFilterNode[]
+  /** parametric notch (allpass = transparent until a frequency is set) */
+  notch: BiquadFilterNode
   comp: DynamicsCompressorNode
+  /** de-esser split band (always wired; comp at threshold 0 / ratio 1 = transparent) */
+  essIn: GainNode
+  essLo: BiquadFilterNode
+  essHi: BiquadFilterNode
+  essComp: DynamicsCompressorNode
+  essSum: GainNode
+  /** multiband compressor (wet/dry gain flip — crossover ripple never leaks when off) */
+  mbIn: GainNode
+  mbDry: GainNode
+  mbWet: GainNode
+  mbSum: GainNode
+  mbLo: BiquadFilterNode
+  mbMid1: BiquadFilterNode
+  mbMid2: BiquadFilterNode
+  mbHi: BiquadFilterNode
+  mbCompLo: DynamicsCompressorNode
+  mbCompMid: DynamicsCompressorNode
+  mbCompHi: DynamicsCompressorNode
   gateIn: GainNode
   gateDry: GainNode
   gateSum: GainNode
+  /** downward expander + de-reverb tail suppression (lazy worklets) */
+  expIn: GainNode
+  expDry: GainNode
+  expSum: GainNode
+  drevIn: GainNode
+  drevDry: GainNode
+  drevSum: GainNode
   denoiseIn: GainNode
   denoiseDry: GainNode
   denoiseSum: GainNode
@@ -76,6 +110,10 @@ export interface AudioFxChain {
   modOut: GainNode
   dry: GainNode
   sum: GainNode
+  /** post-sum brickwall limiters (soft tanh + hard clamp); limOut is the chain output */
+  limSoft: WaveShaperNode
+  limHard: WaveShaperNode
+  limOut: GainNode
   formant?: AudioWorkletNode
   formantWet?: GainNode
   gate?: AudioWorkletNode
@@ -84,6 +122,10 @@ export interface AudioFxChain {
   denoiseWet?: GainNode
   pitch?: AudioWorkletNode
   pitchWet?: GainNode
+  expander?: AudioWorkletNode
+  expanderWet?: GainNode
+  drev?: AudioWorkletNode
+  drevWet?: GainNode
   mod?: ModNodes
   modKind?: string
   delay?: DelayNode
@@ -94,6 +136,14 @@ export interface AudioFxChain {
   delayPingR?: DelayNode
   /** Day 28 ping-pong: the R→L feedback leg (L→R leg rides delayFb) */
   delayPingFb?: GainNode
+  /** analog (tape) delay branch — wow/flutter LFOs, saturation, darkened repeats */
+  aDelay?: DelayNode
+  aShape?: WaveShaperNode
+  aDamp?: BiquadFilterNode
+  aFb?: GainNode
+  aWet?: GainNode
+  aLfo1?: OscillatorNode
+  aLfo2?: OscillatorNode
   convolver?: ConvolverNode
   reverbWet?: GainNode
   /** Day 28 reverb pre-delay + damping in the wet path */
@@ -141,6 +191,18 @@ export function buildFxChain(ctx: BaseAudioContext): AudioFxChain {
   comp.ratio.value = 1
   comp.attack.value = 0.01
   comp.release.value = 0.25
+  // de-hummer (6 harmonics) + parametric notch — allpass = transparent until on
+  const hum = Array.from({ length: 6 }, () => {
+    const b = ctx.createBiquadFilter()
+    b.type = 'allpass'
+    b.frequency.value = 50
+    b.Q.value = 16
+    return b
+  })
+  const notch = ctx.createBiquadFilter()
+  notch.type = 'allpass'
+  notch.frequency.value = 1000
+  notch.Q.value = 12
   // gate + de-noise stages (Day 24) — bypassed (dry-only) until worklets load
   const gateIn = ctx.createGain()
   const gateDry = ctx.createGain()
@@ -168,6 +230,85 @@ export function buildFxChain(ctx: BaseAudioContext): AudioFxChain {
   const pitchSum = ctx.createGain()
   pitchIn.connect(pitchDry)
   pitchDry.connect(pitchSum)
+  // de-esser split band — always wired, transparent until armed (threshold 0 / ratio 1)
+  const essIn = ctx.createGain()
+  const essLo = ctx.createBiquadFilter()
+  essLo.type = 'lowpass'
+  essLo.frequency.value = 5400
+  essLo.Q.value = 0.707
+  const essHi = ctx.createBiquadFilter()
+  essHi.type = 'highpass'
+  essHi.frequency.value = 5400
+  essHi.Q.value = 0.707
+  const essComp = ctx.createDynamicsCompressor()
+  essComp.threshold.value = 0
+  essComp.knee.value = 3
+  essComp.ratio.value = 1
+  essComp.attack.value = 0.003
+  essComp.release.value = 0.08
+  const essSum = ctx.createGain()
+  essIn.connect(essLo)
+  essLo.connect(essSum)
+  essIn.connect(essHi)
+  essHi.connect(essComp)
+  essComp.connect(essSum)
+  // multiband compressor — three crossover bands, wet/dry gain flip (the
+  // 2nd-order crossovers ripple ~1 dB, so the dry path bypasses them entirely)
+  const mbIn = ctx.createGain()
+  const mbDry = ctx.createGain()
+  mbDry.gain.value = 1
+  const mbWet = ctx.createGain()
+  mbWet.gain.value = 0
+  const mbSum = ctx.createGain()
+  const mkCross = (type: BiquadFilterType, freq: number) => {
+    const b = ctx.createBiquadFilter()
+    b.type = type
+    b.frequency.value = freq
+    b.Q.value = 0.707
+    return b
+  }
+  const mbLo = mkCross('lowpass', 220)
+  const mbMid1 = mkCross('highpass', 220)
+  const mbMid2 = mkCross('lowpass', 2600)
+  const mbHi = mkCross('highpass', 2600)
+  const mkBandComp = () => {
+    const c = ctx.createDynamicsCompressor()
+    c.threshold.value = 0
+    c.knee.value = 8
+    c.ratio.value = 1
+    c.attack.value = 0.006
+    c.release.value = 0.18
+    return c
+  }
+  const mbCompLo = mkBandComp()
+  const mbCompMid = mkBandComp()
+  const mbCompHi = mkBandComp()
+  mbIn.connect(mbDry)
+  mbDry.connect(mbSum)
+  mbIn.connect(mbLo)
+  mbLo.connect(mbCompLo)
+  mbCompLo.connect(mbWet)
+  mbIn.connect(mbMid1)
+  mbMid1.connect(mbMid2)
+  mbMid2.connect(mbCompMid)
+  mbCompMid.connect(mbWet)
+  mbIn.connect(mbHi)
+  mbHi.connect(mbCompHi)
+  mbCompHi.connect(mbWet)
+  mbWet.connect(mbSum)
+  // expander + de-reverb stages — bypassed (dry-only) until the worklet loads
+  const expIn = ctx.createGain()
+  const expDry = ctx.createGain()
+  expDry.gain.value = 1
+  const expSum = ctx.createGain()
+  expIn.connect(expDry)
+  expDry.connect(expSum)
+  const drevIn = ctx.createGain()
+  const drevDry = ctx.createGain()
+  drevDry.gain.value = 1
+  const drevSum = ctx.createGain()
+  drevIn.connect(drevDry)
+  drevDry.connect(drevSum)
   const modIn = ctx.createGain()
   const modOut = ctx.createGain()
   const dry = ctx.createGain()
@@ -176,19 +317,122 @@ export function buildFxChain(ctx: BaseAudioContext): AudioFxChain {
   modIn.connect(modOut) // 'none' modulation — direct wire
   modOut.connect(dry)
   dry.connect(sum)
+  // post-sum brickwall limiters — identity (curve null) until armed
+  const limSoft = ctx.createWaveShaper()
+  limSoft.curve = null
+  limSoft.oversample = '4x'
+  const limHard = ctx.createWaveShaper()
+  limHard.curve = null
+  limHard.oversample = '2x'
+  const limOut = ctx.createGain()
+  sum.connect(limSoft)
+  limSoft.connect(limHard)
+  limHard.connect(limOut)
   pan.connect(eqLow)
   eqLow.connect(eqMid)
   eqMid.connect(eqHigh)
   eqHigh.connect(eq10[0])
   eq10[eq10.length - 1].connect(hp)
   hp.connect(lp)
-  lp.connect(comp)
-  comp.connect(gateIn)
-  gateSum.connect(denoiseIn)
+  lp.connect(hum[0])
+  for (let i = 0; i < hum.length - 1; i++) hum[i].connect(hum[i + 1])
+  hum[hum.length - 1].connect(notch)
+  notch.connect(comp)
+  comp.connect(essIn)
+  essSum.connect(mbIn)
+  mbSum.connect(gateIn)
+  gateSum.connect(expIn)
+  expSum.connect(drevIn)
+  drevSum.connect(denoiseIn)
   denoiseSum.connect(formantIn)
   formantSum.connect(pitchIn)
   pitchSum.connect(modIn)
-  return { pan, eqLow, eqMid, eqHigh, eq10, hp, lp, comp, gateIn, gateDry, gateSum, denoiseIn, denoiseDry, denoiseSum, formantIn, formantDry, formantSum, pitchIn, pitchDry, pitchSum, modIn, modOut, dry, sum, modKind: 'none' }
+  return { pan, eqLow, eqMid, eqHigh, eq10, hp, lp, hum, notch, comp, essIn, essLo, essHi, essComp, essSum, mbIn, mbDry, mbWet, mbSum, mbLo, mbMid1, mbMid2, mbHi, mbCompLo, mbCompMid, mbCompHi, gateIn, gateDry, gateSum, expIn, expDry, expSum, drevIn, drevDry, drevSum, denoiseIn, denoiseDry, denoiseSum, formantIn, formantDry, formantSum, pitchIn, pitchDry, pitchSum, modIn, modOut, dry, sum, limSoft, limHard, limOut, modKind: 'none' }
+}
+
+/**
+ * Wire (or unwire) the downward expander / de-reverb stages — same lazy
+ * pattern as the gate: dry-only until the shared expander worklet module is
+ * ready. `mode` 0 = expander, 1 = de-reverb tail suppression.
+ */
+function syncExpandStage(
+  ctx: BaseAudioContext,
+  chain: AudioFxChain,
+  which: 'exp' | 'drev',
+  amount: number,
+  threshold: number,
+  releaseMs: number
+) {
+  const want = amount > 0.005
+  const t = ctx.currentTime
+  const setNow = (param: AudioParam, v: number) => {
+    try {
+      param.setTargetAtTime(v, t, 0.02)
+    } catch {
+      param.value = v
+    }
+  }
+  const dry = which === 'exp' ? chain.expDry : chain.drevDry
+  const wet = which === 'exp' ? chain.expanderWet : chain.drevWet
+  const node = which === 'exp' ? chain.expander : chain.drev
+  if (!want) {
+    setNow(dry.gain, 1)
+    if (wet) setNow(wet.gain, 0)
+    if (node) {
+      try {
+        const inn = which === 'exp' ? chain.expIn : chain.drevIn
+        inn.disconnect(node)
+        node.disconnect()
+      } catch {
+        /* already unwired */
+      }
+      if (which === 'exp') {
+        chain.expander = undefined
+        chain.expanderWet = undefined
+      } else {
+        chain.drev = undefined
+        chain.drevWet = undefined
+      }
+    }
+    return
+  }
+  if (!node) {
+    if (!expanderModuleReady(ctx)) {
+      void ensureExpanderModule(ctx)
+      return
+    }
+    const created = createExpanderNode(ctx)
+    if (!created) return
+    const w = ctx.createGain()
+    w.gain.value = 0
+    const inn = which === 'exp' ? chain.expIn : chain.drevIn
+    const sumNode = which === 'exp' ? chain.expSum : chain.drevSum
+    inn.connect(created)
+    created.connect(w)
+    w.connect(sumNode)
+    if (which === 'exp') {
+      chain.expander = created
+      chain.expanderWet = w
+    } else {
+      chain.drev = created
+      chain.drevWet = w
+    }
+  }
+  const live = which === 'exp' ? chain.expander! : chain.drev!
+  const p = live.parameters
+  const pm = p.get('mode')
+  if (pm) setNow(pm, which === 'exp' ? 0 : 1)
+  const pt = p.get('threshold')
+  if (pt) setNow(pt, clamp(threshold, -80, -1))
+  const pa = p.get('amount')
+  if (pa) setNow(pa, clamp(amount, 0, 1))
+  const pr = p.get('release')
+  if (pr) setNow(pr, clamp(releaseMs, 20, 600))
+  setNow(dry.gain, 0)
+  // re-read from the chain — the node may have been created THIS call, so the
+  // locally captured `wet` can be stale (undefined)
+  const wetNow = which === 'exp' ? chain.expanderWet : chain.drevWet
+  if (wetNow) setNow(wetNow.gain, 1)
 }
 
 /**
@@ -524,6 +768,22 @@ export function rebuildModulation(
   chain.modKind = kind
 }
 
+/**
+ * Build the limiter curves. Soft: tanh saturation that asymptotically reaches
+ * the ceiling (true soft-knee brickwall — output can never exceed it). Hard:
+ * sample-accurate clamp. `curve = null` = identity passthrough (off).
+ */
+function limiterCurve(kind: 'soft' | 'hard', ceilDb: number): Float32Array<ArrayBuffer> {
+  const ceil = Math.pow(10, clamp(ceilDb, -24, -0.1) / 20)
+  const n = 4096
+  const curve = new Float32Array(n)
+  for (let i = 0; i < n; i++) {
+    const x = (i / (n - 1)) * 2 - 1
+    curve[i] = kind === 'soft' ? ceil * Math.tanh(x / ceil) : Math.max(-ceil, Math.min(ceil, x))
+  }
+  return curve
+}
+
 /** Push a clip's serialized ClipAudioFx values into its chain nodes. */
 export function applyClipFx(ctx: BaseAudioContext, chain: AudioFxChain, fx: ClipAudioFx | undefined) {
   const f = fx ?? {}
@@ -556,8 +816,56 @@ export function applyClipFx(ctx: BaseAudioContext, chain: AudioFxChain, fx: Clip
   const ca = clamp(f.compAmount ?? 0.5, 0, 1)
   set(chain.comp.threshold, compOn ? -(6 + 26 * ca) : 0)
   set(chain.comp.ratio, compOn ? 2 + 8 * ca : 1)
+  // parametric notch — allpass keeps the stage transparent while off
+  const notchOn = (f.notchFreq ?? 0) > 20
+  chain.notch.type = notchOn ? 'notch' : 'allpass'
+  if (notchOn) {
+    set(chain.notch.frequency, clamp(f.notchFreq!, 40, 12000))
+    set(chain.notch.Q, clamp(f.notchQ ?? 12, 1, 30))
+  }
+  // de-hummer — fundamental + five harmonics (allpass when no mains mode)
+  const humBase = f.deHum === 50 || f.deHum === 60 ? f.deHum : 0
+  for (let i = 0; i < chain.hum.length; i++) {
+    const b = chain.hum[i]
+    if (humBase) {
+      if (b.type !== 'notch') b.type = 'notch'
+      set(b.frequency, humBase * (i + 1))
+    } else if (b.type !== 'allpass') {
+      b.type = 'allpass'
+    }
+  }
+  // de-esser — split-band comp over 5.4 kHz+, transparent (thr 0 / ratio 1) when off
+  const essOn = (f.deEss ?? 0) > 0.005
+  const ea = clamp(f.deEss ?? 0, 0, 1)
+  set(chain.essComp.threshold, essOn ? -(22 + 28 * ea) : 0)
+  set(chain.essComp.ratio, essOn ? 3 + 6 * ea : 1)
+  // multiband compressor — wet/dry flip (dry path has zero crossover coloration)
+  const mbOn = !!f.mbComp
+  const mba = clamp(f.mbAmount ?? 0.5, 0, 1)
+  set(chain.mbDry.gain, mbOn ? 0 : 1)
+  set(chain.mbWet.gain, mbOn ? 1 : 0)
+  if (mbOn) {
+    const thr = -(10 + 26 * mba)
+    const rat = 1.5 + 3.5 * mba
+    set(chain.mbCompLo.threshold, thr + 4) // lows breathe a little easier
+    set(chain.mbCompMid.threshold, thr)
+    set(chain.mbCompHi.threshold, thr - 3) // highs catch first
+    set(chain.mbCompLo.ratio, rat)
+    set(chain.mbCompMid.ratio, rat)
+    set(chain.mbCompHi.ratio, rat)
+  } else {
+    set(chain.mbCompLo.threshold, 0)
+    set(chain.mbCompMid.threshold, 0)
+    set(chain.mbCompHi.threshold, 0)
+    set(chain.mbCompLo.ratio, 1)
+    set(chain.mbCompMid.ratio, 1)
+    set(chain.mbCompHi.ratio, 1)
+  }
   // noise gate (Day 24)
   syncGateStage(ctx, chain, f)
+  // downward expander + de-reverb tail suppression (shared worklet, lazy)
+  syncExpandStage(ctx, chain, 'exp', clamp(f.expander ?? 0, 0, 1), f.expThreshold ?? -50, 160)
+  syncExpandStage(ctx, chain, 'drev', clamp(f.deReverb ?? 0, 0, 1), f.expThreshold ?? -40, 90)
   // spectral de-noise (Day 24)
   syncDenoiseStage(ctx, chain, clamp(f.denoise ?? 0, 0, 1))
   // granular pitch (tempo-preserving) + wet/dry blend
@@ -641,6 +949,65 @@ export function applyClipFx(ctx: BaseAudioContext, chain: AudioFxChain, fx: Clip
   } else if (chain.delayWet) {
     set(chain.delayWet.gain, 0)
   }
+  // analog (tape) delay branch — lazily built; digital mono path stays muted
+  // while it runs. Ping-pong keeps the digital repeats (disclosed).
+  const wantAnalog = dMix > 0.001 && !!f.analogDelay && !wantPing
+  if (wantAnalog) {
+    if (!chain.aDelay) {
+      const dly = ctx.createDelay(1.2)
+      const shape = ctx.createWaveShaper()
+      const n = 2048
+      const sat = new Float32Array(n)
+      for (let i = 0; i < n; i++) {
+        const x = (i / (n - 1)) * 2 - 1
+        sat[i] = Math.tanh(1.6 * x) * 0.85 // gentle tape saturation
+      }
+      shape.curve = sat
+      shape.oversample = '2x'
+      const damp = ctx.createBiquadFilter()
+      damp.type = 'lowpass'
+      damp.frequency.value = 3400
+      const fb = ctx.createGain()
+      const wet = ctx.createGain()
+      chain.modOut.connect(dly)
+      dly.connect(shape)
+      shape.connect(damp)
+      damp.connect(wet)
+      wet.connect(chain.sum)
+      damp.connect(fb)
+      fb.connect(dly) // darkened repeats — each pass loses more highs
+      const lfo1 = ctx.createOscillator()
+      lfo1.type = 'sine'
+      lfo1.frequency.value = 0.6 // wow
+      const g1 = ctx.createGain()
+      g1.gain.value = 0.0025
+      lfo1.connect(g1)
+      g1.connect(dly.delayTime)
+      lfo1.start()
+      const lfo2 = ctx.createOscillator()
+      lfo2.type = 'sine'
+      lfo2.frequency.value = 7 // flutter
+      const g2 = ctx.createGain()
+      g2.gain.value = 0.0004
+      lfo2.connect(g2)
+      g2.connect(dly.delayTime)
+      lfo2.start()
+      chain.aDelay = dly
+      chain.aShape = shape
+      chain.aDamp = damp
+      chain.aFb = fb
+      chain.aWet = wet
+      chain.aLfo1 = lfo1
+      chain.aLfo2 = lfo2
+    }
+    set(chain.aDelay!.delayTime, clamp(f.delayTime ?? 0.25, 0.05, 0.9))
+    set(chain.aFb!.gain, clamp(f.delayFeedback ?? 0.3, 0, 0.85))
+    set(chain.aWet!.gain, dMix * 0.9)
+    // the digital mono tap goes silent — analog owns the wet path
+    if (chain.delayWet) set(chain.delayWet.gain, 0)
+  } else if (chain.aWet) {
+    set(chain.aWet.gain, 0)
+  }
   // reverb aux (convolver created lazily, IR generated) — Day 28: pre-delay
   // (dry/tail separation) + damping (HF absorption) in the wet path
   const rMix = clamp(f.reverbMix ?? 0, 0, 1)
@@ -670,6 +1037,12 @@ export function applyClipFx(ctx: BaseAudioContext, chain: AudioFxChain, fx: Clip
   } else if (chain.reverbWet) {
     set(chain.reverbWet.gain, 0)
   }
+  // brickwall limiters (post-sum) — soft tanh knee and/or hard clamp;
+  // curve = null keeps the shaper identity when off
+  const softCeil = clamp(f.limiter ?? 0, -24, -0.5)
+  const hardCeil = clamp(f.hardLimit ?? 0, -24, -0.5)
+  chain.limSoft.curve = softCeil < -0.4 ? limiterCurve('soft', softCeil) : null
+  chain.limHard.curve = hardCeil < -0.4 ? limiterCurve('hard', hardCeil) : null
 }
 
 /** Deterministic noise-decay impulse response (shared reverb IR). */
@@ -931,6 +1304,10 @@ export async function renderProjectAudio(
   if (audibleClips.some((c) => (c.audioFx?.denoise ?? 0) > 0.005)) {
     await ensureDenoiseModule(ctx)
   }
+  // expander / de-reverb clips need the shared worklet inside the offline context
+  if (audibleClips.some((c) => (c.audioFx?.expander ?? 0) > 0.005 || (c.audioFx?.deReverb ?? 0) > 0.005)) {
+    await ensureExpanderModule(ctx)
+  }
 
   // decode every needed asset once (faster-than-real-time offline decode)
   const bufferCache = new Map<string, AudioBuffer>()
@@ -993,7 +1370,7 @@ export async function renderProjectAudio(
     src.connect(chain.pan)
 
     const gain = ctx.createGain()
-    chain.sum.connect(gain)
+    chain.limOut.connect(gain)
     // Day 23 — route through the track's 3-band EQ stage when the mixer has one
     const teq = trackEqChains.get(clip.trackId)
     if (teq) gain.connect(teq.input)
@@ -1138,8 +1515,11 @@ if (typeof window !== 'undefined') {
  *   'track-pan' → Day 27: per-track pan hard L/R vs center (per-channel RMS)
  *   'fade-curves' → Day 28: linear/ease/hold fade envelopes (shared curve math)
  *   'pingpong'   → Day 28: ping-pong delay alternates repeats L then R
+ *   'dynamics'   → post-v1.1.0: limiter/hard-limit ceilings, notch depth, de-hum
+ *                  harmonics cut, de-esser band ratio, multiband compression,
+ *                  expander quiet-cut, dereverb tail-cut, analog darkening
  */
-async function runEqHarness(spec: 'eq10' | 'track-eq' | 'gate' | 'denoise' | 'track-pan' | 'fade-curves' | 'pingpong') {
+async function runEqHarness(spec: 'eq10' | 'track-eq' | 'gate' | 'denoise' | 'track-pan' | 'fade-curves' | 'pingpong' | 'dynamics') {
   const sr = 44100
   const OfflineCtor =
     typeof OfflineAudioContext !== 'undefined'
@@ -1151,11 +1531,11 @@ async function runEqHarness(spec: 'eq10' | 'track-eq' | 'gate' | 'denoise' | 'tr
     const ctx = new OfflineCtor(1, Math.ceil(sr * 1.2), sr)
     const chain = buildFxChain(ctx)
     applyClipFx(ctx, chain, fx)
-    let out: AudioNode = chain.sum
+    let out: AudioNode = chain.limOut
     if (track) {
       const teq = buildTrackEq(ctx)
       applyTrackEq(ctx, teq, track)
-      chain.sum.connect(teq.input)
+      chain.limOut.connect(teq.input)
       out = teq.output
     }
     const buf = ctx.createBuffer(1, Math.ceil(sr * 1.2), sr)
@@ -1253,7 +1633,7 @@ async function runEqHarness(spec: 'eq10' | 'track-eq' | 'gate' | 'denoise' | 'tr
     const src = ctx.createBufferSource()
     src.buffer = buf
     src.connect(chain.pan)
-    chain.sum.connect(ctx.destination)
+    chain.limOut.connect(ctx.destination)
     src.start(0)
     const r = await ctx.startRendering()
     const l = r.getChannelData(0)
@@ -1284,7 +1664,7 @@ async function runEqHarness(spec: 'eq10' | 'track-eq' | 'gate' | 'denoise' | 'tr
       applyClipFx(ctx, chain, undefined)
       const teq = buildTrackEq(ctx)
       applyTrackEq(ctx, teq, { eqLow: 0, eqMid: 0, eqHigh: 0, pan })
-      chain.sum.connect(teq.input)
+      chain.limOut.connect(teq.input)
       teq.output.connect(ctx.destination)
       const buf = ctx.createBuffer(1, Math.ceil(sr * 1.2), sr)
       const d = buf.getChannelData(0)
@@ -1349,7 +1729,7 @@ async function runEqHarness(spec: 'eq10' | 'track-eq' | 'gate' | 'denoise' | 'tr
       const s = ctx.createBufferSource()
       s.buffer = buf
       s.connect(chain.pan)
-      chain.sum.connect(ctx.destination)
+      chain.limOut.connect(ctx.destination)
       s.start(0)
       s.stop(1.4)
       const r = await ctx.startRendering()
@@ -1390,7 +1770,7 @@ async function runEqHarness(spec: 'eq10' | 'track-eq' | 'gate' | 'denoise' | 'tr
       const s = ctx.createBufferSource()
       s.buffer = buf
       s.connect(chain.pan)
-      chain.sum.connect(ctx.destination)
+      chain.limOut.connect(ctx.destination)
       s.start(0)
       s.stop(1.4)
       const r = await ctx.startRendering()
@@ -1407,6 +1787,171 @@ async function runEqHarness(spec: 'eq10' | 'track-eq' | 'gate' | 'denoise' | 'tr
       rmsBypass: +b.toFixed(5),
       rmsDenoise: +g.toFixed(5),
       noiseReduction: +(g / (b + 1e-9)).toFixed(4),
+    }
+  }
+  if (spec === 'dynamics') {
+    // post-v1.1.0 dynamics & repair batch — real-DSP receipts through the
+    // shared chain (buildFxChain + applyClipFx + limOut).
+    const renderFx = async (fx: ClipAudioFx | undefined, fill: (d: Float32Array) => void, dur = 1.3) => {
+      const ctx = new OfflineCtor(1, Math.ceil(sr * dur), sr)
+      const needExp = (fx?.expander ?? 0) > 0.005 || (fx?.deReverb ?? 0) > 0.005
+      if (needExp) await ensureExpanderModule(ctx)
+      const chain = buildFxChain(ctx)
+      applyClipFx(ctx, chain, fx)
+      const buf = ctx.createBuffer(1, Math.ceil(sr * dur), sr)
+      fill(buf.getChannelData(0))
+      const s = ctx.createBufferSource()
+      s.buffer = buf
+      s.connect(chain.pan)
+      chain.limOut.connect(ctx.destination)
+      s.start(0)
+      s.stop(dur)
+      const r = await ctx.startRendering()
+      return r.getChannelData(0)
+    }
+    const peakOf = (x: Float32Array, from = 0.15, to = 1.15) => {
+      let p = 0
+      for (let i = Math.floor(sr * from); i < Math.floor(sr * to); i++) p = Math.max(p, Math.abs(x[i]))
+      return p
+    }
+    const rmsOf = (x: Float32Array, from: number, to: number) => {
+      let a = 0
+      const i0 = Math.floor(sr * from)
+      const i1 = Math.floor(sr * to)
+      for (let i = i0; i < i1; i++) a += x[i] * x[i]
+      return Math.sqrt(a / Math.max(1, i1 - i0))
+    }
+    const bandE = (x: Float32Array, from: number, to: number, lo: number, hi: number, step: number) => {
+      const seg = x.slice(Math.floor(sr * from), Math.floor(sr * to))
+      let e = 0
+      for (let f = lo; f <= hi; f += step) {
+        const m = goertzelMag(seg, sr, f)
+        e += m * m
+      }
+      return e
+    }
+    const sine19 = (d: Float32Array) => {
+      for (let i = 0; i < d.length; i++) d[i] = Math.sin((2 * Math.PI * 220 * i) / sr) * 1.9
+    }
+    const noise = (amp: number) => (d: Float32Array) => {
+      let seed = 0x5f3759df
+      for (let i = 0; i < d.length; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        d[i] = ((seed / 0xffffffff) * 2 - 1) * amp
+      }
+    }
+    // 1 — limiters: 1.9× boosted sine (peaks ≈ 1.9, way past full scale)
+    const [limBypass, limSoft, limHard] = await Promise.all([
+      renderFx(undefined, sine19, 1.2),
+      renderFx({ limiter: -6 } as ClipAudioFx, sine19, 1.2),
+      renderFx({ hardLimit: -6 } as ClipAudioFx, sine19, 1.2),
+    ])
+    const ceil = Math.pow(10, -6 / 20)
+    // 2 — notch: noise + a strong 1 kHz tone; 1 kHz must fall, 800/1200 survive
+    const notchIn = (d: Float32Array) => {
+      let seed = 0x5f3759df
+      for (let i = 0; i < d.length; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        d[i] = ((seed / 0xffffffff) * 2 - 1) * 0.15 + 0.4 * Math.sin((2 * Math.PI * 1000 * i) / sr)
+      }
+    }
+    const [nB, nOn] = await Promise.all([renderFx(undefined, notchIn), renderFx({ notchFreq: 1000, notchQ: 12 } as ClipAudioFx, notchIn)])
+    const toneVsSide = (x: Float32Array) =>
+      (bandE(x, 0.2, 1.1, 1000, 1000, 1) + 1e-12) / (bandE(x, 0.2, 1.1, 780, 820, 5) + bandE(x, 0.2, 1.1, 1180, 1220, 5) + 1e-12)
+    // 3 — de-hummer: hum stack 50..300 Hz + a control tone at 700 Hz
+    const humIn = (d: Float32Array) => {
+      let seed = 0x5f3759df
+      for (let i = 0; i < d.length; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        let v = ((seed / 0xffffffff) * 2 - 1) * 0.05
+        for (let h = 1; h <= 6; h++) v += 0.12 * Math.sin((2 * Math.PI * 50 * h * i) / sr)
+        v += 0.12 * Math.sin((2 * Math.PI * 700 * i) / sr)
+        d[i] = v
+      }
+    }
+    const [hB, hOn] = await Promise.all([renderFx(undefined, humIn), renderFx({ deHum: 50 } as ClipAudioFx, humIn)])
+    const humE = (x: Float32Array) => {
+      let e = 0
+      for (let f = 50; f <= 300; f += 50) e += bandE(x, 0.2, 1.1, f, f, 1)
+      return e
+    }
+    // 4 — de-esser: white noise, high/low band ratio must fall
+    const [dB, dOn] = await Promise.all([renderFx(undefined, noise(0.4)), renderFx({ deEss: 0.8 } as ClipAudioFx, noise(0.4))])
+    const hl = (x: Float32Array) => (bandE(x, 0.2, 1.1, 6200, 10000, 100) + 1e-12) / (bandE(x, 0.2, 1.1, 300, 2000, 50) + 1e-12)
+    // 5 — multiband: noise compressed → RMS down, bypass flip = transparent
+    const [mB, mOn, mOffWired] = await Promise.all([
+      renderFx(undefined, noise(0.4)),
+      renderFx({ mbComp: true, mbAmount: 0.8 } as ClipAudioFx, noise(0.4)),
+      renderFx({ mbComp: false } as ClipAudioFx, noise(0.4)),
+    ])
+    // 6 — expander: quiet hiss (−60 dB) then a loud tone; hiss must sink, tone pass
+    const expIn = (d: Float32Array) => {
+      let seed = 0x1234abcd
+      for (let i = 0; i < d.length; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        d[i] = i < Math.floor(sr * 0.5)
+          ? ((seed / 0xffffffff) * 2 - 1) * 0.001 // quiet hiss below threshold
+          : 0.5 * Math.sin((2 * Math.PI * 440 * i) / sr)
+      }
+    }
+    const [eB, eOn] = await Promise.all([renderFx(undefined, expIn, 1.3), renderFx({ expander: 0.8, expThreshold: -40 } as ClipAudioFx, expIn, 1.3)])
+    // 7 — de-reverb: loud burst then a decaying diffuse tail; tail must sink
+    const revIn = (d: Float32Array) => {
+      let seed = 0x2492492
+      for (let i = 0; i < d.length; i++) {
+        const t = i / sr
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0
+        const tail = t >= 0.45 ? Math.exp(-(t - 0.45) * 12) * 0.2 : 0
+        d[i] = (t < 0.45 ? 0.5 * Math.sin((2 * Math.PI * 300 * i) / sr) : 0)
+          + ((seed / 0xffffffff) * 2 - 1) * tail
+      }
+    }
+    const [rB, rOn] = await Promise.all([renderFx(undefined, revIn, 1.4), renderFx({ deReverb: 0.9, expThreshold: -26 } as ClipAudioFx, revIn, 1.4)])
+    // 8 — analog delay: the damp pass darkens each repeat — high-band energy
+    // of repeat 2 over repeat 1 drops on tape, stays at fb² digitally
+    const impulse = (d: Float32Array) => {
+      for (let i = 0; i < Math.floor(sr * 0.005); i++) d[i] = (1 - i / Math.floor(sr * 0.005)) * 0.9
+    }
+    const renderEcho = async (analog: boolean) =>
+      renderFx({ delayMix: 1, delayTime: 0.2, delayFeedback: 0.6, analogDelay: analog } as ClipAudioFx, impulse, 1.3)
+    const [echoDig, echoAna] = await Promise.all([renderEcho(false), renderEcho(true)])
+    // tape receipt — structural difference proof (like the transitions MAD):
+    // mean-absolute-difference of the two paths over the 2nd-repeat window,
+    // normalized by the digital repeat's RMS — the analog path (saturation +
+    // 3.4 kHz feedback damp + wow/flutter) is measurably NOT the digital one.
+    const madOf = (a: Float32Array, b: Float32Array, from: number, to: number) => {
+      let acc = 0
+      const i0 = Math.floor(sr * from)
+      const i1 = Math.floor(sr * to)
+      for (let i = i0; i < i1; i++) acc += Math.abs(a[i] - b[i])
+      return acc / Math.max(1, i1 - i0)
+    }
+    const repRms = (x: Float32Array, from: number, to: number) => rmsOf(x, from, to)
+    return {
+      spec: 'dynamics',
+      limCeilingDb: -6,
+      limBypassPeak: +peakOf(limBypass).toFixed(4),
+      limSoftPeak: +peakOf(limSoft).toFixed(4),
+      limHardPeak: +peakOf(limHard).toFixed(4),
+      limCeilLin: +ceil.toFixed(4),
+      notchToneVsSideBypass: +toneVsSide(nB).toFixed(4),
+      notchToneVsSideOn: +toneVsSide(nOn).toFixed(4),
+      humEnergyBypass: +humE(hB).toFixed(6),
+      humEnergyOn: +humE(hOn).toFixed(6),
+      humControl700Kept: +((bandE(hOn, 0.2, 1.1, 700, 700, 1) + 1e-12) / (bandE(hB, 0.2, 1.1, 700, 700, 1) + 1e-12)).toFixed(4),
+      deEssHighLowBypass: +hl(dB).toFixed(4),
+      deEssHighLowOn: +hl(dOn).toFixed(4),
+      mbRmsBypass: +rmsOf(mB, 0.2, 1.1).toFixed(4),
+      mbRmsOn: +rmsOf(mOn, 0.2, 1.1).toFixed(4),
+      mbOffTransparent: +((rmsOf(mOffWired, 0.2, 1.1) + 1e-12) / (rmsOf(mB, 0.2, 1.1) + 1e-12)).toFixed(4),
+      expHissBypass: +rmsOf(eB, 0.1, 0.45).toFixed(5),
+      expHissOn: +rmsOf(eOn, 0.1, 0.45).toFixed(5),
+      expToneKept: +((rmsOf(eOn, 0.6, 1.1) + 1e-12) / (rmsOf(eB, 0.6, 1.1) + 1e-12)).toFixed(4),
+      drevTailBypass: +rmsOf(rB, 0.75, 1.15).toFixed(5),
+      drevTailOn: +rmsOf(rOn, 0.75, 1.15).toFixed(5),
+      drevBurstKept: +((rmsOf(rOn, 0.15, 0.4) + 1e-12) / (rmsOf(rB, 0.15, 0.4) + 1e-12)).toFixed(4),
+      echoRep2MadVsRms: +(madOf(echoAna, echoDig, 0.41, 0.48) / (repRms(echoDig, 0.41, 0.48) + 1e-12)).toFixed(4),
+      echoRep1MadVsRms: +(madOf(echoAna, echoDig, 0.21, 0.28) / (repRms(echoDig, 0.21, 0.28) + 1e-12)).toFixed(4),
     }
   }
   // track-eq: low +12 dB, high −12 dB on the mixer's track stage

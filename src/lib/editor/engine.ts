@@ -13,6 +13,7 @@ import { drawVisionFrame, getVisionSeed } from '@/lib/effects/vision-render'
 import { applyEasing, applyPixelEffects, buildFilterString, clamp, composeFilters, composeGrades, easeInOut, easeOutBack, effectiveSpeedAt, evaluateKeyframeProperty, fadeCurveFactor, formatTimecode, normalizeGainFor, projectDuration, rampSourceFraction } from './utils'
 import { bridgeWindowFor, outgoingNeighborOf } from './transitionBridge'
 import { applyClipFx, applyTrackEq, buildFxChain, buildTrackEq, makeImpulse, rebuildModulation } from './audio-mix'
+import { ensureExpanderModule } from './expander-worklet'
 import { ensureFormantModule, getFormantError } from './formant-worklet'
 import { ensureGateModule, getGateError } from './gate-worklet'
 import { ensureDenoiseModule, getDenoiseError } from './denoise-worklet'
@@ -195,6 +196,7 @@ class PreviewEngine {
   private formantPreloaded = false
   private gatePreloaded = false
   private denoisePreloaded = false
+  private expanderPreloaded = false
   /** diagnostics: pitch worklet load status ('ready' | 'failed: …' | undefined) */
   pitchStatus: string | undefined = undefined
   /** diagnostics: formant worklet load status ('ready' | 'failed: …' | undefined) */
@@ -542,6 +544,7 @@ class PreviewEngine {
       this.preloadFormantModule()
       this.preloadGateModule()
       this.preloadDenoiseModule()
+      this.preloadExpanderModule()
       // UX60 Phase 3 fix — create a FRESH destination per export. A long-lived
       // MediaStreamAudioDestinationNode can go stale across recorder sessions
       // (its track stays "live" but feeds MediaRecorder zero frames, stalling
@@ -720,6 +723,7 @@ class PreviewEngine {
       this.preloadFormantModule()
       this.preloadGateModule()
       this.preloadDenoiseModule()
+      this.preloadExpanderModule()
       this.ensureAnalyser()
       const project = this.snapshotFn?.().project
       if (!project) return
@@ -750,7 +754,7 @@ class PreviewEngine {
       const chain = this.buildCoreChain()
       const gain = this.audioCtx.createGain()
       src.connect(chain.pan)
-      chain.sum.connect(gain)
+      chain.limOut.connect(gain)
       // Day 23 — every routed clip flows through its track's 3-band EQ stage
       const teq = this.ensureTrackEqChain(clip.trackId)
       const out: AudioNode = teq ? teq.chain.output : gain
@@ -763,7 +767,7 @@ class PreviewEngine {
       try {
         const an = this.audioCtx.createAnalyser()
         an.fftSize = 256
-        chain.sum.connect(an)
+        chain.limOut.connect(an)
         entry.analyser = an
         entry.analyserData = new Uint8Array(an.fftSize)
       } catch {
@@ -887,6 +891,20 @@ class PreviewEngine {
         return
       }
       this.denoiseStatus = 'ready'
+      for (const entry of this.videos.values()) entry.fxSig = undefined
+      for (const entry of this.audios.values()) entry.fxSig = undefined
+    })
+  }
+
+  /** Load the expander/de-reverb worklet once the graph exists; on load, re-sync all chains. */
+  private preloadExpanderModule() {
+    if (!this.audioCtx || this.expanderPreloaded) return
+    this.expanderPreloaded = true
+    void ensureExpanderModule(this.audioCtx).then((ok) => {
+      if (!ok) {
+        console.warn('[novacut] expander worklet unavailable — expander/de-reverb stay bypassed')
+        return
+      }
       for (const entry of this.videos.values()) entry.fxSig = undefined
       for (const entry of this.audios.values()) entry.fxSig = undefined
     })

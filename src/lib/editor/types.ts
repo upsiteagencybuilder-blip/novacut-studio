@@ -444,6 +444,58 @@ export interface ClipAudioFx {
    * put. Heard in preview AND baked into the offline mixdown. 0/undefined = off.
    */
   formant?: number
+  /**
+   * Parametric notch frequency Hz 40..12000 — surgically removes one narrow
+   * band (whine, hum spot, beep). 0/undefined = off; the stage stays an
+   * allpass (transparent) until then. Preview AND mixdown.
+   */
+  notchFreq?: number
+  /** notch resonance Q 1..30 — higher = narrower cut (default 12) */
+  notchQ?: number
+  /**
+   * Mains hum removal — 0/undefined = off, 50 or 60 = the fundamental; the
+   * stage notches the fundamental AND its next five harmonics (fixed Q).
+   */
+  deHum?: 0 | 50 | 60
+  /**
+   * De-esser amount 0..1 — split-band compressor over the 5.4 kHz+ band
+   * tames sibilance while the low band passes untouched. 0 = transparent.
+   */
+  deEss?: number
+  /**
+   * Downward expander amount 0..1 (ratio 1..3) — pushes material below the
+   * threshold further down for gentler gating than the hard gate.
+   */
+  expander?: number
+  /** expander/de-reverb threshold dB −80..−1 (default −50) */
+  expThreshold?: number
+  /**
+   * De-reverb tail-suppression amount 0..1 (ratio 1..6) — fast-attack
+   * expansion ducks the diffuse tail after each direct sound. Honest scope:
+   * suppresses the late tail; a blind dereverberation model stays roadmap.
+   */
+  deReverb?: number
+  /** multiband compressor on/off — three crossover bands compressed independently */
+  mbComp?: boolean
+  /** multiband intensity 0..1 — maps the per-band threshold/ratio */
+  mbAmount?: number
+  /**
+   * Soft limiter ceiling dB −24..−0.5 — tanh-knee brickwall that never lets
+   * the clip exceed the ceiling. 0/undefined = off.
+   */
+  limiter?: number
+  /**
+   * Hard limiter ceiling dB −24..−0.5 — sample-accurate hard clamp, zero
+   * overshoot. True lookahead stays roadmap. 0/undefined = off.
+   */
+  hardLimit?: number
+  /**
+   * Tape-style analog delay — the mono delay path gains wow/flutter
+   * (0.6 Hz + 7 Hz drift on the delay time), tape saturation in the wet
+   * path and darkened repeats (low-pass in the feedback loop). Ping-pong
+   * stays digital (disclosed in the catalog).
+   */
+  analogDelay?: boolean
 }
 
 /**

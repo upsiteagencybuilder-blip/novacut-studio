@@ -17,29 +17,29 @@ export const SOUND_TOOLS: ProTool[] = [
   { id: 'sound-track-equalizer', name: 'Per-Track EQ (Mixer)', section: 'sound', group: 'EQ & filters', status: 'live', desc: '3-band EQ (low shelf 200 Hz, mid peak 1.2 kHz, high shelf 4.2 kHz) on every track in the mixer — the engine routes each clip through its track stage and the offline mixdown matches', action: 'open-mixer' },
   { id: 'sound-high-pass-filter', name: 'High Pass Filter', section: 'sound', group: 'EQ & filters', status: 'live', desc: 'Cut rumble and wind below a chosen frequency (Audio FX Cut Low)' },
   { id: 'sound-low-pass-filter', name: 'Low Pass Filter', section: 'sound', group: 'EQ & filters', status: 'live', desc: 'Roll off highs for muffled or distant perspectives (Audio FX Cut High)' },
-  { id: 'sound-notch-filter', name: 'Notch Filter', section: 'sound', group: 'EQ & filters', status: 'planned', desc: 'Surgically remove a narrow whine or hum band' },
+  { id: 'sound-notch-filter', name: 'Notch Filter', section: 'sound', group: 'EQ & filters', status: 'live', desc: 'Parametric notch (40 Hz–12 kHz, Q 1–30) surgically removes a whine or beep — the stage stays a transparent allpass until set; heard live and baked into exports', action: 'open-properties-audiofx' },
 
   // -------- Dynamics --------
   { id: 'sound-dynamic-compressor', name: 'Dynamic Compressor', section: 'sound', group: 'Dynamics', status: 'live', desc: 'Per-clip compressor with amount control in the Audio FX chain' },
-  { id: 'sound-multiband-compressor', name: 'Multiband Compressor', section: 'sound', group: 'Dynamics', status: 'planned', desc: 'Compress low, mid and high bands independently' },
-  { id: 'sound-limiter', name: 'Limiter', section: 'sound', group: 'Dynamics', status: 'planned', desc: 'True brickwall limiting beyond the soft master limiter stays roadmap' },
-  { id: 'sound-hard-limiter', name: 'Hard Limiter', section: 'sound', group: 'Dynamics', status: 'planned', desc: 'Clamp peaks hard at a ceiling with lookahead' },
+  { id: 'sound-multiband-compressor', name: 'Multiband Compressor', section: 'sound', group: 'Dynamics', status: 'live', desc: 'Three crossover bands (220 Hz / 2.6 kHz) compressed independently with one amount knob — lows breathe, highs catch first; wet/dry flip keeps the bypass path ripple-free, runs live + mixdown', action: 'open-properties-audiofx' },
+  { id: 'sound-limiter', name: 'Limiter', section: 'sound', group: 'Dynamics', status: 'live', desc: 'Per-clip soft-knee brickwall: tanh saturation asymptotically reaches the ceiling (−24…−0.5 dB), so the output can never exceed it — post-sum in preview and the offline mixdown', action: 'open-properties-audiofx' },
+  { id: 'sound-hard-limiter', name: 'Hard Limiter', section: 'sound', group: 'Dynamics', status: 'live', desc: 'Sample-accurate hard clamp at a ceiling (−24…−0.5 dB) with zero overshoot, stacked after the soft limiter; true lookahead stays roadmap', action: 'open-properties-audiofx' },
   { id: 'sound-vocal-enhancer', name: 'Vocal Enhancer', section: 'sound', group: 'Dynamics', status: 'live', desc: 'Dialogue Clarity preset — high-pass + presence EQ + compressor' },
-  { id: 'sound-de-esser', name: 'De-Esser', section: 'sound', group: 'Dynamics', status: 'planned', desc: 'Tame harsh sibilance in the 5 to 8 kHz range' },
+  { id: 'sound-de-esser', name: 'De-Esser', section: 'sound', group: 'Dynamics', status: 'live', desc: 'Split-band compressor over 5.4 kHz+ (threshold/ratio from one amount knob) tames sibilance while the low band passes untouched — transparent at 0, live + mixdown', action: 'open-properties-audiofx' },
 
   // -------- Restoration --------
-  { id: 'sound-de-hummer', name: 'De-Hummer', section: 'sound', group: 'Restoration', status: 'planned', desc: 'Remove mains hum and its harmonics automatically' },
-  { id: 'sound-de-reverb-tool', name: 'De-Reverb Tool', section: 'sound', group: 'Restoration', status: 'planned', desc: 'Reduce room echo captured in difficult locations' },
+  { id: 'sound-de-hummer', name: 'De-Hummer', section: 'sound', group: 'Restoration', status: 'live', desc: 'Pick 50 or 60 Hz mains — six notch biquads cut the fundamental AND its next five harmonics (fixed Q 16); allpass-transparent until a mode is picked, live + mixdown', action: 'open-properties-audiofx' },
+  { id: 'sound-de-reverb-tool', name: 'De-Reverb Tool', section: 'sound', group: 'Restoration', status: 'live', desc: 'Tail suppression via fast-attack downward expansion (ratio up to 6:1) — the gain drops the instant direct sound stops, ducking the diffuse echo tail; honest scope: reduces the late tail, blind dereverb stays roadmap', action: 'open-properties-audiofx' },
   { id: 'sound-de-noise-tool', name: 'De-Noise Tool', section: 'sound', group: 'Restoration', status: 'live', desc: 'One-knob spectral de-noise — auto-learned noise floor (running minimum statistics) subtracted via STFT spectral gating, amount 0–100%; runs live and bakes into the offline mixdown', action: 'open-properties-audiofx' },
   { id: 'sound-noise-gate', name: 'Noise Gate', section: 'sound', group: 'Restoration', status: 'live', desc: 'Envelope-follower gate with threshold (−80..−1 dB) and release (20–1500 ms) that mutes hiss and room tone between words — heard in preview and baked into exports', action: 'open-properties-audiofx' },
-  { id: 'sound-expander', name: 'Expander', section: 'sound', group: 'Restoration', status: 'planned', desc: 'Push quiet noise further down for gentler gating' },
+  { id: 'sound-expander', name: 'Expander', section: 'sound', group: 'Restoration', status: 'live', desc: 'Downward expander (ratio 1–3, shared AudioWorklet with the de-reverb) pushes material below the threshold further down — gentler than the hard gate, heard live and in exports', action: 'open-properties-audiofx' },
 
   // -------- Reverb & delay --------
   { id: 'sound-studio-reverb', name: 'Studio Reverb', section: 'sound', group: 'Reverb & delay', status: 'live', desc: 'Convolution reverb per clip with Room / Hall / Stadium sizes, pre-delay (0–250 ms) and damping (HF absorption) in the wet path' },
   { id: 'sound-surround-reverb', name: 'Surround Reverb', section: 'sound', group: 'Reverb & delay', status: 'planned', desc: 'Multichannel reverb tails for 5.1 and 7.1 mixes' },
   { id: 'sound-convolution-reverb', name: 'Convolution Reverb', section: 'sound', group: 'Reverb & delay', status: 'planned', desc: 'Impulse-response reverb sampled from real spaces (generated IR ships today)' },
   { id: 'sound-delay-effect', name: 'Delay Effect', section: 'sound', group: 'Reverb & delay', status: 'live', desc: 'Feedback delay unit with time, repeat and wet mix per clip — plus a ping-pong mode whose repeats alternate left/right' },
-  { id: 'sound-analog-delay', name: 'Analog Delay', section: 'sound', group: 'Reverb & delay', status: 'planned', desc: 'Tape-style delay with drift, wow and saturation' },
+  { id: 'sound-analog-delay', name: 'Analog Delay', section: 'sound', group: 'Reverb & delay', status: 'live', desc: 'Tape-style mono echo: 0.6 Hz wow + 7 Hz flutter on the delay time, tanh tape saturation in the wet path and darkened repeats (low-pass inside the feedback loop); ping-pong stays digital — disclosed', action: 'open-properties-audiofx' },
 
   // -------- Modulation --------
   { id: 'sound-chorus-effect', name: 'Chorus Effect', section: 'sound', group: 'Modulation', status: 'live', desc: 'Detuned doubled copies thicken voices (Audio FX Modulate: Chorus)' },
