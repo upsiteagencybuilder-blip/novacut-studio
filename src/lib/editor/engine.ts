@@ -48,6 +48,8 @@ interface PoolEntry {
   fxSig?: string
   /** owning track id (for per-track meters) */
   trackId?: string
+  /** the submix bus this entry's output currently routes through (null = master) */
+  busId?: string | null
   /** passive level tap for per-track meters */
   analyser?: AnalyserNode
   analyserData?: Uint8Array
@@ -209,6 +211,8 @@ class PreviewEngine {
   private masterAnalyser: AnalyserNode | null = null
   /** Day 23 — per-track 3-band EQ stages (mixer), keyed by track id */
   private trackEqChains = new Map<string, { chain: TrackEqChain; sig: string }>()
+  /** submix bus gain nodes (post-v1.1.0) — per bus id, feeding master/export */
+  private busGains = new Map<string, GainNode>()
   private analyserData: Uint8Array | null = null
   private analyserFloat: Float32Array | null = null
   private renderPending = false
@@ -760,9 +764,23 @@ class PreviewEngine {
       const out: AudioNode = teq ? teq.chain.output : gain
       entry.outNode = out
       if (teq) gain.connect(teq.chain.input)
-      if (this.masterAnalyser) out.connect(this.masterAnalyser)
-      else out.connect(this.audioCtx.destination)
-      if (this.exportDest) out.connect(this.exportDest)
+      // post-v1.1.0 — honor the track's submix bus at route time
+      const track = this.snapshotFn?.().project?.tracks.find((tr) => tr.id === clip.trackId)
+      const busId = track?.busId || null
+      entry.busId = busId
+      if (busId) {
+        const bus = this.ensureBusGain(busId, this.snapshotFn?.().project?.buses?.[busId] ?? 1)
+        if (bus) out.connect(bus)
+        else {
+          if (this.masterAnalyser) out.connect(this.masterAnalyser)
+          else out.connect(this.audioCtx.destination)
+          if (this.exportDest) out.connect(this.exportDest)
+        }
+      } else {
+        if (this.masterAnalyser) out.connect(this.masterAnalyser)
+        else out.connect(this.audioCtx.destination)
+        if (this.exportDest) out.connect(this.exportDest)
+      }
       // passive tap for per-track meters
       try {
         const an = this.audioCtx.createAnalyser()
@@ -816,6 +834,81 @@ class PreviewEngine {
     if (!rec || rec.sig === sig) return
     rec.sig = sig
     applyTrackEq(this.audioCtx, rec.chain, track)
+  }
+
+  /** Get (or create) a submix bus gain node feeding master + export. */
+  private ensureBusGain(busId: string, volume: number): GainNode | null {
+    if (!this.audioCtx) return null
+    try {
+      let bus = this.busGains.get(busId)
+      if (!bus) {
+        bus = this.audioCtx.createGain()
+        bus.gain.value = volume
+        const sinks: AudioNode[] = []
+        if (this.masterAnalyser) sinks.push(this.masterAnalyser)
+        else sinks.push(this.audioCtx.destination)
+        if (this.exportDest) sinks.push(this.exportDest)
+        for (const s of sinks) bus.connect(s)
+        this.busGains.set(busId, bus)
+      } else {
+        try {
+          bus.gain.setTargetAtTime(volume, this.audioCtx.currentTime, 0.02)
+        } catch {
+          bus.gain.value = volume
+        }
+      }
+      return bus
+    } catch {
+      return null
+    }
+  }
+
+  /**
+   * Post-v1.1.0 — keep every routed entry's output on the right submix bus.
+   * Rewires only when a track's busId actually changed (cheap no-op frames).
+   */
+  private syncTrackBus(
+    track: { id: string; busId?: string | null },
+    buses: Record<string, number> | undefined
+  ) {
+    const ctx = this.audioCtx
+    if (!ctx) return
+    const busId = track.busId || null
+    const rewire = (entries: Map<string, PoolEntry>, clips: { id: string; trackId: string }[]) => {
+      for (const [clipId, entry] of entries) {
+        const clip = clips.find((c) => c.id === clipId)
+        if (!clip || clip.trackId !== track.id || !entry.srcNode) continue
+        const normalized = entry.busId || null
+        if (normalized === busId) continue
+        const target = busId
+          ? this.ensureBusGain(busId, buses?.[busId] ?? 1)
+          : null
+        try {
+          entry.outNode?.disconnect()
+        } catch {
+          /* best effort */
+        }
+        const sinks: AudioNode[] = []
+        if (target) sinks.push(target)
+        else {
+          const masterSink: AudioNode = this.masterAnalyser ?? ctx.destination
+          sinks.push(masterSink)
+          if (this.exportDest) sinks.push(this.exportDest)
+        }
+        for (const s of sinks) {
+          try {
+            entry.outNode?.connect(s)
+          } catch {
+            /* best effort */
+          }
+        }
+        entry.busId = busId
+      }
+    }
+    const project = this.snapshotFn?.().project
+    if (!project) return
+    rewire(this.videos, project.clips)
+    rewire(this.audios, project.clips)
   }
 
   /** Push a clip's ClipAudioFx values into its chain nodes (called on signature change). */
@@ -1642,6 +1735,7 @@ class PreviewEngine {
       if (track.kind !== 'audio') continue
       const trackVolume = track.volume ?? 1
       this.syncTrackEq(track)
+      this.syncTrackBus(track, project.buses)
       const clips = project.clips.filter((c) => c.trackId === track.id && t >= c.start - 0.0001 && t < c.start + c.duration)
       for (const clip of clips) {
         if (!clip.mediaId) continue
@@ -1918,7 +2012,10 @@ class PreviewEngine {
         if (el) {
           const routed = this.videos.get(clip.id)!
           this.ensureAudioChain(clip, routed)
-          if (track) this.syncTrackEq(track)
+          if (track) {
+            this.syncTrackEq(track)
+            this.syncTrackBus(track, project.buses)
+          }
           // solo — when any track is soloed, unsoloed tracks go silent
           const anySolo = project.tracks.some((tr) => tr.solo)
           const audible = !!track && !track.muted && (!anySolo || !!track.solo)

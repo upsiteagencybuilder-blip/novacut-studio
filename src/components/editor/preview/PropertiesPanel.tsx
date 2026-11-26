@@ -7,6 +7,7 @@ import { averageCentroids, gridEnergyCentroid, subjectCropRect } from '@/lib/edi
 import {
   Activity,
   AlignCenter,
+  AlignHorizontalJustifyCenter,
   AlignLeft,
   AlignRight,
   AudioLines,
@@ -50,12 +51,14 @@ import {
   Sticker,
   Strikethrough,
   Sun,
+  Tags,
   Timer,
   Trash2,
   Type,
   Underline,
   VolumeX,
   Wand2,
+  Waves,
   X,
   type LucideIcon,
 } from 'lucide-react'
@@ -80,7 +83,19 @@ import { looksLikeSolidBackdrop } from '@/lib/editor/bg-detect'
 import { clamp, computeHistogram, computeLumaWaveform, defaultSpeedRamp, evalCurveAt, formatTimecode, KEYFRAME_PROPERTIES, levelToDbfs, normalizeGainFor, rampMultAt, round2, SPEED_RAMP_PRESETS, uid } from '@/lib/editor/utils'
 import { BUILTIN_LUTS } from '@/lib/editor/builtin-luts'
 import { VOICE_FX_PRESETS, matchVoicePreset, type VoiceFxPreset } from '@/lib/editor/voice-presets'
-import { EQ10_FREQS } from '@/lib/editor/audio-mix'
+import { EQ10_FREQS, encodeWav } from '@/lib/editor/audio-mix'
+import {
+  REVERB_SPACES,
+  SOUND_ROLE_PRESETS,
+  analyzeAmbience,
+  correlateEnvelopes,
+  envelopeOf,
+  synthesizeAmbienceBed,
+  type SyncResult,
+} from '@/lib/editor/sound-tools'
+import { createClipFromMedia } from '@/lib/editor/constants'
+import { decodeSource } from '@/lib/effects/voice'
+import { importFiles } from '@/lib/editor/importer'
 import { detectBeats } from '@/lib/effects/beat-detect'
 import { KeyframeCurveEditor } from '@/components/editor/preview/KeyframeCurve'
 import { cn } from '@/lib/utils'
@@ -2700,6 +2715,9 @@ function Eq10Band({ eq10, onChange }: { eq10?: number[]; onChange: (gains: numbe
 function AudioFxSection({ clip }: { clip: Clip }) {
   const updateClip = useEditor((s) => s.updateClip)
   const extractAudioFromVideo = useEditor((s) => s.extractAudioFromVideo)
+  const addMediaAsset = useEditor((s) => s.addMediaAsset)
+  const addClip = useEditor((s) => s.addClip)
+  const setImporting = useEditor((s) => s.setImporting)
   const fx: Partial<ClipAudioFx> = clip.audioFx ?? {}
 
   const patch = (p: Partial<ClipAudioFx>, history: boolean | string = 'audio-fx') =>
@@ -2709,6 +2727,109 @@ function AudioFxSection({ clip }: { clip: Clip }) {
     // presets start from a clean slate so toggles (e.g. compressor off) reset too
     updateClip(clip.id, { audioFx: { ...p } as ClipAudioFx }, true)
     toast.success(`Audio FX preset applied`)
+  }
+
+  // Post-v1.1.0 — Essential Sound role tags: tag the clip, then auto-treat
+  // applies the role's proven FX patch in one undoable step.
+  const applySoundRole = (role: 'dialogue' | 'music' | 'sfx' | 'ambience') => {
+    const preset = SOUND_ROLE_PRESETS[role]
+    if (!preset) return
+    if (clip.soundRole === role) {
+      updateClip(clip.id, { soundRole: undefined, audioFx: null }, true)
+      toast('Sound role cleared')
+      return
+    }
+    updateClip(clip.id, { soundRole: role, audioFx: { ...preset.patch } as ClipAudioFx }, true)
+    toast.success(`Essential Sound: ${preset.label} ${preset.emoji} — treatment applied`)
+  }
+
+  /** decode a clip's source buffer (shared by the sync + ambience tools) */
+  const decodeClip = async (c: Clip): Promise<AudioBuffer | null> => {
+    if (!c.mediaId) return null
+    const asset = useEditor.getState().media.find((m) => m.id === c.mediaId)
+    if (!asset?.rawBlob) return null
+    try {
+      return await decodeSource(asset.rawBlob)
+    } catch {
+      return null
+    }
+  }
+
+  // Post-v1.1.0 — Audio Sync Tool: envelope cross-correlation against every
+  // other audio-carrying clip; the best match shifts THIS clip's start so
+  // both takes line up (dual-system / multi-device sync use case).
+  const [syncBusy, setSyncBusy] = useState(false)
+  const runSync = async () => {
+    if (syncBusy) return
+    setSyncBusy(true)
+    try {
+      const s = useEditor.getState()
+      const bufA = await decodeClip(clip)
+      if (!bufA) {
+        toast.error('No decodable audio on this clip')
+        return
+      }
+      const sr = bufA.sampleRate
+      const envA = envelopeOf(bufA, sr)
+      let best: { clip: Clip; result: SyncResult } | null = null
+      for (const other of s.project.clips) {
+        if (other.id === clip.id) continue
+        if (other.kind !== 'video' && other.kind !== 'audio') continue
+        if (other.muted || !other.mediaId) continue
+        const bufB = await decodeClip(other)
+        if (!bufB) continue
+        const result = correlateEnvelopes({ sr, hop: Math.round((sr * 10) / 1000), envA, envB: envelopeOf(bufB, sr) })
+        if (!best || result.confidence > best.result.confidence) best = { clip: other, result }
+      }
+      if (!best || best.result.confidence < 0.05) {
+        toast('No correlated partner found — sync works when clips share the same recording')
+        return
+      }
+      // A's content at time t matches B's at t + lag → startA = startB − lag/speedA
+      const shift = -(best.result.offsetSec / Math.max(0.0625, clip.speed ?? 1))
+      updateClip(clip.id, { start: Math.max(0, +(clip.start + shift).toFixed(3)) }, true)
+      toast.success(`Synced to “${best.clip.name}” — offset ${(best.result.offsetSec > 0 ? '+' : '') + best.result.offsetSec}s, confidence ${Math.round(best.result.confidence * 100)}%`)
+    } catch {
+      toast.error('Sync analysis failed')
+    } finally {
+      setSyncBusy(false)
+    }
+  }
+
+  // Post-v1.1.0 — Ambience Matcher: profile THIS clip's noise floor, then
+  // synthesize a matching room-tone bed on an audio track below.
+  const [ambBusy, setAmbBusy] = useState(false)
+  const runAmbience = async () => {
+    if (ambBusy) return
+    setAmbBusy(true)
+    setImporting(true)
+    try {
+      const buf = await decodeClip(clip)
+      if (!buf) {
+        toast.error('No decodable audio to match')
+        return
+      }
+      const profile = analyzeAmbience(buf)
+      const bed = await synthesizeAmbienceBed(profile, Math.max(1, clip.duration))
+      const blob = encodeWav(bed)
+      const file = new File([blob], `Room tone (${clip.name}).wav`, { type: 'audio/wav' })
+      const assets = await importFiles([file])
+      if (!assets.length) {
+        toast.error('Could not build the room-tone bed')
+        return
+      }
+      for (const a of assets) addMediaAsset(a)
+      const s = useEditor.getState()
+      const targetTrack = [...s.project.tracks].reverse().find((t) => t.kind === 'audio')
+      const newClip = createClipFromMedia(s.project, assets[0], targetTrack?.id, Math.max(0, clip.start))
+      addClip(newClip)
+      toast.success(`Room-tone bed matched to this clip's floor — placed on ${targetTrack?.name ?? 'an audio track'} (−34 dBFS target)`)
+    } catch {
+      toast.error('Ambience matching failed')
+    } finally {
+      setAmbBusy(false)
+      setImporting(false)
+    }
   }
 
   // Day 22 — voice looks are exclusive: a preset replaces the whole voice
@@ -2762,6 +2883,68 @@ function AudioFxSection({ clip }: { clip: Clip }) {
           Pan, EQ, filters, compressor, reverb, echo, modulation and formant for this clip&apos;s sound — heard in preview and baked into exports.
         </p>
       )}
+
+      {/* Post-v1.1.0 — Essential Sound tags: role + one-tap auto-treat */}
+      <div className="space-y-1.5 rounded-lg border border-(--nc-line) bg-(--nc-panel-soft) p-2" data-nc-essential-sound>
+        <div className="flex items-center gap-1.5 text-[10px] font-medium text-muted-foreground">
+          <Tags className="h-3 w-3 shrink-0" />
+          Essential Sound
+        </div>
+        <div className="grid grid-cols-4 gap-1">
+          {(['dialogue', 'music', 'sfx', 'ambience'] as const).map((role) => {
+            const preset = SOUND_ROLE_PRESETS[role]
+            const active = clip.soundRole === role
+            return (
+              <button
+                key={role}
+                type="button"
+                data-nc-sound-role={role}
+                aria-pressed={active}
+                title={preset.hint}
+                onClick={() => applySoundRole(role)}
+                className={cn(
+                  'flex flex-col items-center gap-0.5 rounded-lg border px-1 py-1.5 text-[10px] transition',
+                  active
+                    ? 'border-emerald-400/70 bg-emerald-400/10 text-foreground'
+                    : 'border-(--nc-line) bg-(--nc-panel) text-muted-foreground hover:border-emerald-400/50 hover:text-foreground'
+                )}
+              >
+                <span aria-hidden>{preset.emoji}</span>
+                {preset.label}
+              </button>
+            )
+          })}
+        </div>
+        <p className="text-[9px] leading-snug text-muted-foreground/75">
+          Tag the clip&apos;s role — each tag applies its proven treatment (one undo). Tap again to clear.
+        </p>
+      </div>
+
+      {/* Post-v1.1.0 — match & align tools (sync + ambience) */}
+      <div className="grid grid-cols-2 gap-1.5" data-nc-audio-tools>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-7 gap-1.5 text-[11px]"
+          disabled={syncBusy}
+          data-nc-audio-sync
+          onClick={() => void runSync()}
+        >
+          <AlignHorizontalJustifyCenter className="h-3 w-3" />
+          {syncBusy ? 'Analyzing…' : 'Sync to clips'}
+        </Button>
+        <Button
+          variant="outline"
+          size="sm"
+          className="h-7 gap-1.5 text-[11px]"
+          disabled={ambBusy}
+          data-nc-ambience-match
+          onClick={() => void runAmbience()}
+        >
+          <Waves className="h-3 w-3" />
+          {ambBusy ? 'Matching…' : 'Match room tone'}
+        </Button>
+      </div>
 
       {/* Day 22 — voice FX presets: robot / deep / chipmunk / radio / telephone */}
       <div className="space-y-1.5 rounded-lg border border-(--nc-line) bg-(--nc-panel-soft) p-2" data-nc-voice-presets>
@@ -3065,8 +3248,45 @@ function AudioFxSection({ clip }: { clip: Clip }) {
             onChange={(v) => patch({ reverbDamp: v }, 'reverb-damp')}
             format={fmtPct}
           />
+          {/* Post-v1.1.0 — IR library: 8 space models (early reflections + tone) */}
+          <SelectRow
+            label="Space"
+            value={fx.reverbIR ?? 'default'}
+            onChange={(v) => patch({ reverbIR: v === 'default' ? undefined : v }, true)}
+          >
+            <SelectItem value="default" className="text-[11px]">Default tail</SelectItem>
+            {REVERB_SPACES.map((s) => (
+              <SelectItem key={s.id} value={s.id} className="text-[11px]">
+                {s.name}
+              </SelectItem>
+            ))}
+          </SelectRow>
         </>
       )}
+
+      {/* Post-v1.1.0 — binaural spatializer (HRTF over any stereo output) */}
+      <div className="space-y-1.5 rounded-lg border border-(--nc-line) bg-(--nc-panel-soft) p-2" data-nc-spatial>
+        <div className="flex items-center gap-2">
+          <span className="w-14 shrink-0 text-[11px] text-muted-foreground">3D Space</span>
+          <span className="flex-1 text-[10px] text-muted-foreground/75">HRTF binaural placement</span>
+          <Switch
+            checked={!!fx.spatial}
+            onCheckedChange={(on) => patch({ spatial: on }, true)}
+            aria-label="Binaural spatializer"
+            data-nc-spatial-switch
+          />
+        </div>
+        {!!fx.spatial && (
+          <>
+            <SliderRow label="Left/Right" min={-1} max={1} step={0.05} value={fx.spatialX ?? 0} onChange={(v) => patch({ spatialX: v }, 'spatial')} format={(v) => (Math.abs(v) < 0.03 ? 'Center' : v < 0 ? `L ${Math.round(-v * 100)}` : `R ${Math.round(v * 100)}`)} />
+            <SliderRow label="Height" min={-1} max={1} step={0.05} value={fx.spatialY ?? 0} onChange={(v) => patch({ spatialY: v }, 'spatial')} format={(v) => (Math.abs(v) < 0.03 ? 'Ear level' : v < 0 ? 'Below' : 'Above')} />
+            <SliderRow label="Distance" min={0} max={1} step={0.05} value={fx.spatialDist ?? 0.4} onChange={(v) => patch({ spatialDist: v }, 'spatial')} format={(v) => `${(0.5 + 7.5 * v).toFixed(1)} m`} />
+            <p className="text-[9px] leading-snug text-muted-foreground/75">
+              Binaural HRTF — headphones sell the illusion best; stereo speakers still get the placement.
+            </p>
+          </>
+        )}
+      </div>
 
       {/* delay */}
       <SliderRow

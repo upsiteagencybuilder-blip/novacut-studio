@@ -3,10 +3,12 @@
 /**
  * Audio mixer — per-track faders (0..×1.5), mute + solo switches, per-track
  * 3-band EQ (Day 23), live per-track level meters and a master output meter
- * (dB scale + peak hold) driven by the engine analysers.
+ * (dB scale + peak hold) driven by the engine analysers. Post-v1.1.0: the
+ * loudness radar (rolling momentary LUFS vs target), submix bus faders and
+ * per-track record-enable arms.
  */
 import { useEffect, useRef, useState } from 'react'
-import { AudioLines, ChevronDown, Film, Headphones, Layers, SlidersVertical, Volume2, VolumeX } from 'lucide-react'
+import { AudioLines, ChevronDown, Circle, Film, Headphones, Layers, SlidersVertical, Volume2, VolumeX } from 'lucide-react'
 import { useEditor } from '@/lib/editor/store'
 import { getEngine } from '@/lib/editor/engine'
 import { KWeight } from '@/lib/editor/audio-mix'
@@ -17,6 +19,114 @@ import { Slider } from '@/components/ui/slider'
 
 const VIOLET_GRADIENT = 'linear-gradient(90deg, #8b5cf6, #e879f9)'
 const ROSE_GRADIENT = 'linear-gradient(90deg, #f43f5e, #fb7185)'
+
+/**
+ * Post-v1.1.0 — Loudness Radar: a 60-second rolling plot of the momentary
+ * LUFS (same K-weighted tap as MasterLufs) against a −14 LUFS target line.
+ * Green band = ±3 LU of target, amber = ±6, rose = beyond. The canvas is
+ * pure direct-DOM (one rAF), no React re-renders per frame.
+ */
+function LoudnessRadar({ target = -14 }: { target?: number }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  useEffect(() => {
+    let raf = 0
+    let alive = true
+    let kw: KWeight | null = null
+    let sampleRate = 0
+    let lastPush = 0
+    const W = 320
+    const H = 76
+    const tick = (now: number) => {
+      if (!alive) return
+      try {
+        const engine = getEngine()
+        const data = engine.getMasterTimeData()
+        if (data && data.length) {
+          const sr = engine.audioContext?.sampleRate ?? 48000
+          if (!kw || sampleRate !== sr) {
+            kw = new KWeight(sr)
+            sampleRate = sr
+          }
+          const out = new Float32Array(data.length)
+          kw.process(data, out)
+          let ms = 0
+          for (let i = 0; i < out.length; i++) ms += out[i] * out[i]
+          // push a trace point every 250 ms (60 s ring at 4 Hz)
+          if (now - lastPush > 250) {
+            lastPush = now
+            const instantaneous = -0.691 + 10 * Math.log10(Math.max((ms / out.length) * 2, 1e-12))
+            const ring = radarRing.value
+            ring.push(instantaneous)
+            while (ring.length > 240) ring.shift()
+          }
+        }
+      } catch {
+        /* engine not playing — the plot just holds */
+      }
+      const canvas = canvasRef.current
+      if (canvas) {
+        const g = canvas.getContext('2d')
+        if (g) {
+          const ring = radarRing.value
+          g.clearRect(0, 0, W, H)
+          // target bands: ±3 green, ±6 amber, beyond rose
+          const yOf = (v: number) => H - ((v - (target - 24)) / 30) * H
+          g.fillStyle = 'rgba(52,211,153,0.10)'
+          g.fillRect(0, yOf(target + 3), W, yOf(target - 3) - yOf(target + 3))
+          g.fillStyle = 'rgba(251,191,36,0.10)'
+          g.fillRect(0, yOf(target + 6), W, yOf(target - 6) - yOf(target + 6))
+          // target line
+          g.strokeStyle = 'rgba(52,211,153,0.65)'
+          g.setLineDash([4, 3])
+          g.beginPath()
+          g.moveTo(0, yOf(target))
+          g.lineTo(W, yOf(target))
+          g.stroke()
+          g.setLineDash([])
+          // the radar trace
+          if (ring.length > 1) {
+            g.strokeStyle = '#e879f9'
+            g.lineWidth = 1.5
+            g.beginPath()
+            const step = W / 239
+            for (let i = 0; i < ring.length; i++) {
+              const x = i * step
+              const y = yOf(Math.max(target - 24, Math.min(target + 6, ring[i])))
+              if (i === 0) g.moveTo(x, y)
+              else g.lineTo(x, y)
+            }
+            g.stroke()
+          }
+        }
+      }
+      raf = requestAnimationFrame(tick)
+    }
+    raf = requestAnimationFrame(tick)
+    return () => {
+      alive = false
+      cancelAnimationFrame(raf)
+    }
+  }, [target])
+  return (
+    <div className="space-y-1 pt-0.5" data-nc-loudness-radar>
+      <div className="flex items-center gap-1.5 text-[9px] font-semibold uppercase tracking-wider text-muted-foreground">
+        <Circle className="size-2.5 text-fuchsia-400" />
+        Loudness radar · 60 s vs {target} LUFS
+      </div>
+      <canvas
+        ref={canvasRef}
+        width={320}
+        height={76}
+        role="img"
+        aria-label="Rolling momentary loudness radar against the minus 14 LUFS target"
+        className="w-full rounded-lg border border-(--nc-line)"
+      />
+    </div>
+  )
+}
+
+/** shared ring buffer for the radar trace (module-level, survives re-renders) */
+const radarRing: { value: number[] } = { value: [] }
 
 /** Live master peak meter with peak-hold marker and a dB tick scale. */
 function MasterMeter() {
@@ -259,6 +369,24 @@ function TrackFaderRow({ track }: { track: Track }) {
           />
         </div>
 
+        {/* post-v1.1.0 — record-enable arm: the next voiceover lands HERE at the playhead */}
+        <button
+          type="button"
+          title={track.armed ? 'Disarm recording — voiceovers stop targeting this track' : 'Record-enable — the next voiceover records onto this track'}
+          onClick={() => updateTrack(track.id, { armed: !track.armed }, true)}
+          aria-pressed={!!track.armed}
+          aria-label={`${track.armed ? 'Disarm' : 'Record-enable'} ${track.name}`}
+          data-nc-track-arm={track.id}
+          className={cn(
+            'flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition',
+            track.armed
+              ? 'bg-rose-500/20 text-rose-300'
+              : 'bg-(--nc-panel) text-muted-foreground hover:bg-(--nc-panel-strong) hover:text-foreground'
+          )}
+        >
+          <Circle className={cn('size-3.5', track.armed && 'fill-rose-400')} />
+        </button>
+
         {/* solo — isolate this track while everything else goes silent */}
         <button
           type="button"
@@ -316,6 +444,33 @@ function TrackFaderRow({ track }: { track: Track }) {
 
       {/* Day 23 — per-track 3-band EQ (engine + offline mixdown both route through it) */}
       <TrackEq track={track} updateTrack={updateTrack} />
+
+      {/* post-v1.1.0 — submix bus routing: Master or one of the two buses */}
+      <div className="mt-2 flex items-center gap-1.5" data-nc-track-bus={track.id}>
+        <span className="w-8 shrink-0 text-[9px] uppercase tracking-wider text-muted-foreground/70">Bus</span>
+        <div className="flex flex-1 gap-1">
+          {(['master', 'bus-a', 'bus-b'] as const).map((b) => {
+            const active = (track.busId ?? 'master') === b
+            return (
+              <button
+                key={b}
+                type="button"
+                data-nc-bus-pick={b}
+                aria-pressed={active}
+                onClick={() => updateTrack(track.id, { busId: b === 'master' ? null : b }, true)}
+                className={cn(
+                  'flex-1 rounded-md border px-1 py-1 text-[9px] font-semibold transition-colors',
+                  active
+                    ? 'border-fuchsia-400/50 bg-fuchsia-400/10 text-foreground'
+                    : 'border-transparent text-muted-foreground hover:bg-white/5'
+                )}
+              >
+                {b === 'master' ? 'Master' : b === 'bus-a' ? 'Bus A' : 'Bus B'}
+              </button>
+            )
+          })}
+        </div>
+      </div>
 
       {/* live track output */}
       <div className="mt-2 flex items-center gap-2">
@@ -409,6 +564,8 @@ function TrackEq({ track, updateTrack }: { track: Track; updateTrack: (id: strin
 export function MixerDialog() {
   const open = useEditor((s) => s.activeDialog === 'mixer')
   const tracks = useEditor((s) => s.project.tracks)
+  const buses = useEditor((s) => s.project.buses)
+  const setBusVolume = useEditor((s) => s.setBusVolume)
   const masterVolume = useEditor((s) => s.masterVolume)
   const masterMuted = useEditor((s) => s.masterMuted)
   const setMasterVolume = useEditor((s) => s.setMasterVolume)
@@ -416,6 +573,11 @@ export function MixerDialog() {
   const openDialog = useEditor((s) => s.openDialog)
 
   const effectiveMaster = masterMuted ? 0 : masterVolume
+  const busRows = [
+    { id: 'bus-a', name: 'Bus A' },
+    { id: 'bus-b', name: 'Bus B' },
+  ]
+  const busesUsed = busRows.filter((b) => tracks.some((t) => t.busId === b.id))
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && openDialog(null)}>
@@ -426,7 +588,7 @@ export function MixerDialog() {
             Audio mixer
           </DialogTitle>
           <DialogDescription>
-            Balance track faders, solo a track (headphones) to isolate it, and watch the live output meters.
+            Balance track faders, solo a track (headphones) to isolate it, arm it for recording, route it to a bus, and watch the live output meters.
           </DialogDescription>
         </DialogHeader>
 
@@ -436,6 +598,40 @@ export function MixerDialog() {
             <TrackFaderRow key={track.id} track={track} />
           ))}
         </div>
+
+        {/* post-v1.1.0 — submix bus faders (shown once any track is assigned) */}
+        {busesUsed.length > 0 && (
+          <div className="space-y-2 rounded-xl border border-fuchsia-400/25 bg-fuchsia-500/[0.05] p-2.5" data-nc-bus-section>
+            <div className="flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+              <Layers className="size-3 text-fuchsia-300" />
+              Submix buses
+            </div>
+            {busesUsed.map((bus) => {
+              const vol = buses?.[bus.id] ?? 1
+              return (
+                <div key={bus.id} className="flex items-center gap-2">
+                  <span className="w-12 shrink-0 text-[11px] text-muted-foreground">{bus.name}</span>
+                  <Slider
+                    min={0}
+                    max={1.5}
+                    step={0.01}
+                    value={[vol]}
+                    onValueChange={(v) => setBusVolume(bus.id, v[0] ?? 1, `bus-${bus.id}`)}
+                    className="flex-1"
+                    aria-label={`${bus.name} volume`}
+                    data-nc-bus-fader={bus.id}
+                  />
+                  <span className="w-12 text-right font-mono text-[10px] tabular-nums text-muted-foreground">
+                    ×{vol.toFixed(2)}
+                  </span>
+                </div>
+              )
+            })}
+            <p className="text-[9px] leading-snug text-muted-foreground/75">
+              Assigned tracks sum here before the master — one fader for the whole group, live and in exports.
+            </p>
+          </div>
+        )}
 
         {/* master row */}
         <div className="nc-glass space-y-2 rounded-xl p-3">
@@ -475,6 +671,10 @@ export function MixerDialog() {
             </p>
           </div>
           <MasterLufs />
+          <LoudnessRadar target={-14} />
+          <p className="text-[9px] leading-snug text-muted-foreground/75">
+            Radar: rolling momentary loudness against the −14 LUFS streaming target (±3 LU green band). Level the mix so the trace rides the green.
+          </p>
         </div>
       </DialogContent>
     </Dialog>

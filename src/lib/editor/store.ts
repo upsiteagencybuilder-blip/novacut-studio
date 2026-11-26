@@ -318,6 +318,8 @@ interface EditorStore {
   /* ---------- tracks ---------- */
   addTrack: (kind: TrackKind) => void
   updateTrack: (id: string, patch: Partial<Track>, history?: boolean | string) => void
+  /** post-v1.1.0 — set a submix bus fader (0..1.5), one undo step */
+  setBusVolume: (busId: string, volume: number, history?: boolean | string) => void
   removeTrack: (id: string) => void
   setTrackVolume: (id: string, volume: number, history?: boolean | string) => void
   /** solo a track — other tracks are silenced during playback (solo again to unsolo) */
@@ -2602,6 +2604,17 @@ export const useEditor = create<EditorStore>((set, get) => ({
       project: withUpdatedAt({
         ...s.project,
         tracks: s.project.tracks.map((t) => (t.id === id ? { ...t, volume: clamp(volume, 0, 1.5) } : t)),
+      }),
+    }))
+  },
+
+  setBusVolume: (busId, volume, history) => {
+    if (history === true) get().pushHistory()
+    else if (typeof history === 'string') get().pushHistory(history)
+    set((s) => ({
+      project: withUpdatedAt({
+        ...s.project,
+        buses: { ...(s.project.buses ?? {}), [busId]: clamp(volume, 0, 1.5) },
       }),
     }))
   },

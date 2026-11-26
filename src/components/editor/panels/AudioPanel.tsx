@@ -27,6 +27,10 @@ import { SoundBrowser } from '@/components/editor/panels/SoundBrowser'
 import { loadIdList, saveIdList, toggleIdInList } from '@/lib/effects/favorites'
 import { useEditor } from '@/lib/editor/store'
 import { importFiles } from '@/lib/editor/importer'
+import { createClipFromMedia } from '@/lib/editor/constants'
+import { FOLEY_PADS } from '@/lib/editor/sound-tools'
+import { renderEffectToWav } from '@/lib/effects/audio-render'
+import { SOUND_FX_EFFECTS } from '@/lib/effects/soundfx'
 import { formatShortTime } from '@/lib/editor/utils'
 import { cn } from '@/lib/utils'
 import { rovingGridKeydown } from '@/lib/editor/roving'
@@ -96,7 +100,17 @@ function VoiceoverRecorder({ active = true }: { active?: boolean }) {
         const assets = await importFiles([file])
         assets.forEach(addMediaAsset)
         if (assets.length > 0) {
-          toast.success(`Voiceover saved to the media library (${formatClock(seconds)})`)
+          // post-v1.1.0 — record-enable: an armed audio track receives the take
+          // at the playhead, in addition to the library copy
+          const s = useEditor.getState()
+          const armed = s.project.tracks.find((t) => t.kind === 'audio' && t.armed)
+          if (armed) {
+            const clip = createClipFromMedia(s.project, assets[0], armed.id, Math.max(0, s.currentTime))
+            s.addClip(clip)
+            toast.success(`Voiceover recorded onto “${armed.name}” at the playhead (${formatClock(seconds)}) — also saved to the library`)
+          } else {
+            toast.success(`Voiceover saved to the media library (${formatClock(seconds)})`)
+          }
         } else {
           toast.error("Couldn't import the recording — unsupported format")
         }
@@ -322,6 +336,93 @@ function VoiceoverRecorder({ active = true }: { active?: boolean }) {
   )
 }
 
+/* ---------------- foley sampler (post-v1.1.0) ---------------- */
+
+/**
+ * Foley Sampler — 8 pads wired to the procedural SFX registry. A pad press
+ * renders the SFX offline to WAV (the same pipeline as the sound browser),
+ * drops it in the library and places it on the timeline at the PLAYHEAD on
+ * the armed (or first) audio track. Deterministic renders, local-first.
+ */
+function FoleySampler() {
+  const [busyPad, setBusyPad] = useState<string | null>(null)
+  const addMediaAsset = useEditor((s) => s.addMediaAsset)
+  const addClip = useEditor((s) => s.addClip)
+  const setImporting = useEditor((s) => s.setImporting)
+
+  const hit = useCallback(
+    async (padId: string) => {
+      if (busyPad) return
+      const pad = FOLEY_PADS.find((p) => p.id === padId)
+      if (!pad) return
+      const effect = SOUND_FX_EFFECTS.find((e) => e.id === pad.effectId)
+      if (!effect) {
+        toast.error('Pad source missing from the SFX registry')
+        return
+      }
+      setBusyPad(padId)
+      setImporting(true)
+      try {
+        const rendered = await renderEffectToWav(effect)
+        const file = new File([rendered.blob], `Foley ${pad.label}.wav`, { type: 'audio/wav' })
+        const assets = await importFiles([file])
+        if (!assets.length) {
+          toast.error('Could not render the pad')
+          return
+        }
+        for (const a of assets) addMediaAsset(a)
+        const s = useEditor.getState()
+        const target = s.project.tracks.find((t) => t.kind === 'audio' && t.armed) ?? s.project.tracks.find((t) => t.kind === 'audio')
+        const clip = createClipFromMedia(s.project, assets[0], target?.id, Math.max(0, s.currentTime))
+        addClip(clip)
+        toast.success(`${pad.emoji} ${pad.label} placed at the playhead (${rendered.duration.toFixed(2)}s)`)
+      } catch {
+        toast.error('Foley pad render failed')
+      } finally {
+        setBusyPad(null)
+        setImporting(false)
+      }
+    },
+    [addClip, addMediaAsset, busyPad, setImporting],
+  )
+
+  return (
+    <div className='nc-glass rounded-lg p-3' data-nc-foley>
+      <div className='flex items-center justify-between'>
+        <span className='text-[11px] font-semibold uppercase tracking-wider text-muted-foreground'>Foley sampler</span>
+        <span className='text-[9px] text-muted-foreground/75'>taps land at the playhead</span>
+      </div>
+      <div className='mt-2 grid grid-cols-4 gap-1.5'>
+        {FOLEY_PADS.map((pad) => (
+          <button
+            key={pad.id}
+            type='button'
+            data-nc-foley-pad={pad.id}
+            aria-label={`Foley pad ${pad.label}`}
+            disabled={!!busyPad}
+            onClick={() => void hit(pad.id)}
+            className={cn(
+              'flex flex-col items-center gap-0.5 rounded-lg border border-(--nc-line) bg-(--nc-panel) px-1 py-2 text-[10px] transition active:scale-95',
+              busyPad === pad.id ? 'opacity-60' : 'hover:border-emerald-400/50 hover:text-foreground text-muted-foreground',
+            )}
+          >
+            <span className='text-base leading-none' aria-hidden>
+              {busyPad === pad.id ? <Loader2 className='size-4 animate-spin' /> : pad.emoji}
+            </span>
+            <span className='flex items-center gap-0.5'>
+              <span className='rounded border border-(--nc-line) px-0.5 text-[8px] text-muted-foreground/70'>{pad.key}</span>
+              {pad.label}
+            </span>
+          </button>
+        ))}
+      </div>
+      <p className='mt-1.5 text-[9px] leading-snug text-muted-foreground/75'>
+        Each pad renders a real procedural SFX, saves it to the library and places it at the playhead — on the armed audio track when one is record-enabled in the mixer.
+      </p>
+    </div>
+  )
+}
+
 /* ---------------- panel ---------------- */
 
 const AUDIO_TABS: Array<{ id: AudioTab; label: string; icon: typeof Music }> = [
@@ -335,6 +436,8 @@ export function AudioPanel({ active = true }: { active?: boolean }) {
 
   return (
     <div className='space-y-3'>
+      <VoiceoverRecorder active={active} />
+      <FoleySampler />
       {/* ---------- hub tabs ---------- */}
       <div
         className='grid grid-cols-3 gap-1 rounded-xl border border-(--nc-line) bg-(--nc-panel-soft) p-1'

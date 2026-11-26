@@ -496,6 +496,25 @@ export interface ClipAudioFx {
    * stays digital (disclosed in the catalog).
    */
   analogDelay?: boolean
+  /**
+   * Convolution reverb space id — one of REVERB_SPACES (sound-tools.ts):
+   * the IR is synthesized from that space's acoustic model (early-reflection
+   * pattern + frequency-dependent decay). Undefined = the default
+   * generated IR.
+   */
+  reverbIR?: string
+  /**
+   * Binaural spatializer (Web Audio PannerNode, HRTF) — places the clip in
+   * 3D space; heard over any stereo output, best with headphones.
+   * False/undefined = plain stereo chain.
+   */
+  spatial?: boolean
+  /** spatializer x −1 (hard left) .. 1 (hard right) */
+  spatialX?: number
+  /** spatializer y −1 (below) .. 1 (above) */
+  spatialY?: number
+  /** spatializer distance 0..1 → z 0.5..8 m from the listener */
+  spatialDist?: number
 }
 
 /**
@@ -609,6 +628,11 @@ export interface Clip {
   fadeInCurve?: 'linear' | 'ease' | 'hold'
   /** fade-out curve shape (Day 28) — linear (default) / ease / hold */
   fadeOutCurve?: 'linear' | 'ease' | 'hold'
+  /**
+   * Essential Sound role tag (post-v1.1.0) — dialogue / music / sfx /
+   * ambience; drives the one-tap auto-treat presets in Audio FX.
+   */
+  soundRole?: 'dialogue' | 'music' | 'sfx' | 'ambience'
   audioFx?: ClipAudioFx | null
   /** mega-effects overlay (particles/grain/vignette/leaks...) drawn over this clip */
   overlay?: { effectId: string; intensity: number } | null
@@ -652,6 +676,17 @@ export interface Track {
   eqHigh?: number
   /** per-track pan (mixer) — −1 hard left .. 1 hard right, 0 = center (Day 27) */
   pan?: number
+  /**
+   * Submix bus assignment (post-v1.1.0) — undefined/null = straight to
+   * master; 'bus-a' | 'bus-b' route the track through that bus fader before
+   * the master (engine + offline mixdown both honor it).
+   */
+  busId?: string | null
+  /**
+   * Record-enable arm (post-v1.1.0) — the next voiceover recording is placed
+   * on this track at the playhead instead of just the media library.
+   */
+  armed?: boolean
 }
 
 export interface Project {
@@ -663,6 +698,12 @@ export interface Project {
   backgroundColor: string
   tracks: Track[]
   clips: Clip[]
+  /**
+   * Submix bus volumes (post-v1.1.0) — 'bus-a' / 'bus-b' → fader 0..1.5
+   * (1 = unity). Tracks assigned via Track.busId route through their bus
+   * before the master, live and in the offline mixdown.
+   */
+  buses?: Record<string, number>
   /** colored labeled ruler pins — persists with the project (undoable) */
   markers?: TimelineMarker[]
   createdAt: number

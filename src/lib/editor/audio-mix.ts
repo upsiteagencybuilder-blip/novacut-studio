@@ -22,6 +22,7 @@ import { createFormantNode, ensureFormantModule, formantModuleReady } from './fo
 import { createGateNode, ensureGateModule, gateModuleReady } from './gate-worklet'
 import { createDenoiseNode, ensureDenoiseModule, denoiseModuleReady } from './denoise-worklet'
 import { createExpanderNode, ensureExpanderModule, expanderModuleReady } from './expander-worklet'
+import { makeSpaceImpulse } from './sound-tools'
 
 /* ---------------- chain types + builder (shared with the engine) ---------------- */
 
@@ -114,6 +115,12 @@ export interface AudioFxChain {
   limSoft: WaveShaperNode
   limHard: WaveShaperNode
   limOut: GainNode
+  /** binaural spatializer — sum → (spatDry | panner→spatWet) → limSoft; wet/dry flip */
+  spatDry: GainNode
+  spatWet: GainNode
+  panner: PannerNode
+  /** current IR space id (undefined = default generated IR) */
+  reverbIRId?: string
   formant?: AudioWorkletNode
   formantWet?: GainNode
   gate?: AudioWorkletNode
@@ -325,9 +332,19 @@ export function buildFxChain(ctx: BaseAudioContext): AudioFxChain {
   limHard.curve = null
   limHard.oversample = '2x'
   const limOut = ctx.createGain()
-  sum.connect(limSoft)
-  limSoft.connect(limHard)
-  limHard.connect(limOut)
+  // binaural spatializer — wet/dry flip so the HRTF coloration never leaks off
+  const spatDry = ctx.createGain()
+  spatDry.gain.value = 1
+  const spatWet = ctx.createGain()
+  spatWet.gain.value = 0
+  const panner = ctx.createPanner()
+  try {
+    panner.panningModel = 'HRTF'
+    panner.distanceModel = 'inverse'
+    panner.refDistance = 1
+  } catch {
+    /* older engines — equalpower fallback is fine */
+  }
   pan.connect(eqLow)
   eqLow.connect(eqMid)
   eqMid.connect(eqHigh)
@@ -347,7 +364,14 @@ export function buildFxChain(ctx: BaseAudioContext): AudioFxChain {
   denoiseSum.connect(formantIn)
   formantSum.connect(pitchIn)
   pitchSum.connect(modIn)
-  return { pan, eqLow, eqMid, eqHigh, eq10, hp, lp, hum, notch, comp, essIn, essLo, essHi, essComp, essSum, mbIn, mbDry, mbWet, mbSum, mbLo, mbMid1, mbMid2, mbHi, mbCompLo, mbCompMid, mbCompHi, gateIn, gateDry, gateSum, expIn, expDry, expSum, drevIn, drevDry, drevSum, denoiseIn, denoiseDry, denoiseSum, formantIn, formantDry, formantSum, pitchIn, pitchDry, pitchSum, modIn, modOut, dry, sum, limSoft, limHard, limOut, modKind: 'none' }
+  sum.connect(spatDry)
+  spatDry.connect(limSoft)
+  sum.connect(panner)
+  panner.connect(spatWet)
+  spatWet.connect(limSoft)
+  limSoft.connect(limHard)
+  limHard.connect(limOut)
+  return { pan, eqLow, eqMid, eqHigh, eq10, hp, lp, hum, notch, comp, essIn, essLo, essHi, essComp, essSum, mbIn, mbDry, mbWet, mbSum, mbLo, mbMid1, mbMid2, mbHi, mbCompLo, mbCompMid, mbCompHi, gateIn, gateDry, gateSum, expIn, expDry, expSum, drevIn, drevDry, drevSum, denoiseIn, denoiseDry, denoiseSum, formantIn, formantDry, formantSum, pitchIn, pitchDry, pitchSum, modIn, modOut, dry, sum, spatDry, spatWet, panner, limSoft, limHard, limOut, modKind: 'none' }
 }
 
 /**
@@ -1009,13 +1033,18 @@ export function applyClipFx(ctx: BaseAudioContext, chain: AudioFxChain, fx: Clip
     set(chain.aWet.gain, 0)
   }
   // reverb aux (convolver created lazily, IR generated) — Day 28: pre-delay
-  // (dry/tail separation) + damping (HF absorption) in the wet path
+  // (dry/tail separation) + damping (HF absorption) in the wet path.
+  // Post-v1.1.0: the IR comes from the space-model library when reverbIR is
+  // set, and rebuilds when the space changes.
   const rMix = clamp(f.reverbMix ?? 0, 0, 1)
+  const wantIR = f.reverbIR ?? null
   if (rMix > 0.001) {
     if (!chain.convolver) {
+      // first build — create the whole wet path
       const size = clamp(f.reverbSize ?? 0.6, 0.2, 1)
       const conv = ctx.createConvolver()
-      conv.buffer = makeImpulse(ctx, 0.4 + 2.8 * size)
+      conv.buffer = wantIR ? makeSpaceImpulse(ctx, wantIR, size) : makeImpulse(ctx, 0.4 + 2.8 * size)
+      chain.reverbIRId = wantIR ?? undefined
       const predelay = ctx.createDelay(0.25)
       const damp = ctx.createBiquadFilter()
       damp.type = 'lowpass'
@@ -1030,12 +1059,50 @@ export function applyClipFx(ctx: BaseAudioContext, chain: AudioFxChain, fx: Clip
       chain.reverbWet = wet
       chain.reverbPredelay = predelay
       chain.reverbDamp = damp
+    } else if ((chain.reverbIRId ?? null) !== (wantIR ?? null)) {
+      // space changed — swap the IR, keep the rest of the wet path
+      const size = clamp(f.reverbSize ?? 0.6, 0.2, 1)
+      chain.convolver.buffer = wantIR ? makeSpaceImpulse(ctx, wantIR, size) : makeImpulse(ctx, 0.4 + 2.8 * size)
+      chain.reverbIRId = wantIR ?? undefined
     }
     set(chain.reverbPredelay!.delayTime, clamp(f.reverbPredelay ?? 0, 0, 0.25))
     set(chain.reverbDamp!.frequency, 1200 + (1 - clamp(f.reverbDamp ?? 0, 0, 1)) * 10800)
     set(chain.reverbWet!.gain, rMix * 0.8)
   } else if (chain.reverbWet) {
     set(chain.reverbWet.gain, 0)
+  }
+  // binaural spatializer — wet/dry flip; position the panner + listener
+  const spatOn = !!f.spatial
+  set(chain.spatDry.gain, spatOn ? 0 : 1)
+  set(chain.spatWet.gain, spatOn ? 1 : 0)
+  if (spatOn) {
+    try {
+      const px = clamp(f.spatialX ?? 0, -1, 1)
+      const py = clamp(f.spatialY ?? 0, -1, 1)
+      const pz = clamp(0.5 + 7.5 * clamp(f.spatialDist ?? 0.4, 0, 1), 0.5, 8)
+      const pos = chain.panner.positionX
+      if (pos) {
+        set(pos, px * 4)
+        set(chain.panner.positionY, py * 3)
+        set(chain.panner.positionZ, -pz)
+      } else {
+        ;(chain.panner as unknown as { setPosition?: (x: number, y: number, z: number) => void }).setPosition?.(px * 4, py * 3, -pz)
+      }
+      const listener = ctx.listener
+      if (listener.positionX) {
+        set(listener.positionX, 0)
+        set(listener.positionY, 0)
+        set(listener.positionZ, 0)
+        set(listener.forwardX, 0)
+        set(listener.forwardY, 0)
+        set(listener.forwardZ, -1)
+        set(listener.upX, 0)
+        set(listener.upY, 1)
+        set(listener.upZ, 0)
+      }
+    } catch {
+      /* listener setup optional */
+    }
   }
   // brickwall limiters (post-sum) — soft tanh knee and/or hard clamp;
   // curve = null keeps the shaper identity when off
@@ -1346,12 +1413,27 @@ export async function renderProjectAudio(
     }
   }
   const trackEqChains = new Map<string, TrackEqChain>()
+  // post-v1.1.0 — submix buses: tracks assigned a bus route through its gain
+  // before the master (mirrors the live engine)
+  const busGains = new Map<string, GainNode>()
+  const busesInUse = [...new Set(project.tracks.map((tr) => tr.busId).filter((b): b is string => !!b))]
+  for (const busId of busesInUse) {
+    const bus = ctx.createGain()
+    bus.gain.value = project.buses?.[busId] ?? 1
+    bus.connect(master)
+    busGains.set(busId, bus)
+  }
+  const trackTarget = (trackId: string): AudioNode => {
+    const tr = project.tracks.find((t) => t.id === trackId)
+    const bus = tr?.busId ? busGains.get(tr.busId) : undefined
+    return bus ?? master
+  }
   for (const tr of project.tracks) {
     const any = (tr.eqLow ?? 0) !== 0 || (tr.eqMid ?? 0) !== 0 || (tr.eqHigh ?? 0) !== 0
     if (!any) continue
     const teq = buildTrackEq(ctx)
     applyTrackEq(ctx, teq, tr)
-    teq.output.connect(master)
+    teq.output.connect(trackTarget(tr.id))
     trackEqChains.set(tr.id, teq)
   }
 
@@ -1371,10 +1453,11 @@ export async function renderProjectAudio(
 
     const gain = ctx.createGain()
     chain.limOut.connect(gain)
-    // Day 23 — route through the track's 3-band EQ stage when the mixer has one
+    // Day 23 — route through the track's 3-band EQ stage when the mixer has one;
+    // post-v1.1.0 — through the track's submix bus when assigned
     const teq = trackEqChains.get(clip.trackId)
     if (teq) gain.connect(teq.input)
-    else gain.connect(master)
+    else gain.connect(trackTarget(clip.trackId))
 
     // volume envelope: clip volume × normalize × track volume × fade × duck
     const env = duckEnvs?.get(clip.id)
