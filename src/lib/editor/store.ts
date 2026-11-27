@@ -320,6 +320,8 @@ interface EditorStore {
   updateTrack: (id: string, patch: Partial<Track>, history?: boolean | string) => void
   /** post-v1.1.0 — set a submix bus fader (0..1.5), one undo step */
   setBusVolume: (busId: string, volume: number, history?: boolean | string) => void
+  /** post-v1.1.0 — apply a source-scaling policy to every visual clip at once */
+  setSourceScaling: (policy: 'cover' | 'contain' | 'stretch') => void
   removeTrack: (id: string) => void
   setTrackVolume: (id: string, volume: number, history?: boolean | string) => void
   /** solo a track — other tracks are silenced during playback (solo again to unsolo) */
@@ -2615,6 +2617,17 @@ export const useEditor = create<EditorStore>((set, get) => ({
       project: withUpdatedAt({
         ...s.project,
         buses: { ...(s.project.buses ?? {}), [busId]: clamp(volume, 0, 1.5) },
+      }),
+    }))
+  },
+
+  setSourceScaling: (policy) => {
+    get().pushHistory('source-scaling')
+    set((s) => ({
+      project: withUpdatedAt({
+        ...s.project,
+        sourceScaling: policy,
+        clips: s.project.clips.map((c) => (c.kind === 'video' || c.kind === 'image' ? { ...c, fit: policy } : c)),
       }),
     }))
   },

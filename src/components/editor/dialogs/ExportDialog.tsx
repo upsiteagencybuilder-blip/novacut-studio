@@ -41,9 +41,12 @@ import {
   cancelExport,
   exportProjectAudio,
   extensionForMime,
+  hevcSupported,
   startExport,
   supportedExportMimeTypes,
 } from '@/lib/editor/exporter'
+import { exportMjpegContainer } from '@/lib/editor/avi-mov-mux'
+import { injectPngMetadata, type ExportMetadata } from '@/lib/editor/audio-mix'
 import { ExportFilmStrip, ExportSuccessBurst } from './ExportCelebration'
 import { EXPORT_PRESETS, EXPORT_QUALITY_PRESETS } from '@/lib/editor/constants'
 import { getSmartDefaultExportPreset, recordExportPreset } from '@/lib/editor/smart-defaults'
@@ -95,8 +98,16 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { Slider } from '@/components/ui/slider'
 import { Switch } from '@/components/ui/switch'
 
-type ExportFormat = 'webm' | 'mp4'
+type ExportFormat = 'webm' | 'mp4' | 'avi' | 'mov'
 type AudioFormat = 'wav' | 'mp3'
+
+/** post-v1.1.0 — device-optimized export presets (resolution·fps·bitrate bundles) */
+const DEVICE_PRESETS: Array<{ id: string; label: string; emoji: string; width: number; height: number; fps: number; bitrate: number; format: 'mp4' }> = [
+  { id: 'iphone', label: 'iPhone', emoji: '📱', width: 1920, height: 1080, fps: 30, bitrate: 12_000_000, format: 'mp4' },
+  { id: 'ipad', label: 'iPad', emoji: '🖥️', width: 2224, height: 1668, fps: 30, bitrate: 16_000_000, format: 'mp4' },
+  { id: 'android', label: 'Android', emoji: '🤖', width: 1080, height: 1920, fps: 30, bitrate: 10_000_000, format: 'mp4' },
+  { id: 'playstation', label: 'PlayStation', emoji: '🎮', width: 1920, height: 1080, fps: 60, bitrate: 20_000_000, format: 'mp4' },
+]
 
 function safeFileName(name: string): string {
   const cleaned = (name || '').replace(/[\\/:*?"<>|]+/g, '').trim()
@@ -157,6 +168,13 @@ export function ExportDialog() {
   const [burnCaptions, setBurnCaptions] = useState(true)
   const [sidecarFormat, setSidecarFormat] = useState<'srt' | 'vtt' | 'ass'>('srt')
 
+  // post-v1.1.0 — metadata, max render quality, device presets, source scaling
+  const [meta, setMeta] = useState<ExportMetadata>({})
+  const [embedMeta, setEmbedMeta] = useState(false)
+  const [maxQuality, setMaxQuality] = useState(false)
+  const sourceScaling = useEditor((s) => s.project.sourceScaling ?? 'cover')
+  const setSourceScaling = useEditor((s) => s.setSourceScaling)
+
   // Day 55: branding kit — watermark + intro/outro auto-attach
   const [branding, setBrandingState] = useState<BrandingKit>(DEFAULT_BRANDING)
   const setBranding = (patch: Partial<BrandingKit>) =>
@@ -186,10 +204,17 @@ export function ExportDialog() {
 
   // browser-supported export containers (client-only API, safe fallback list)
   const supported = useMemo(() => supportedExportMimeTypes(), [])
+  // post-v1.1.0 — HEVC probe (format option only when the browser truly records H.265)
+  const hevcOk = useMemo(() => hevcSupported(), [])
   const webmLabel = supported.some((c) => c.format === 'webm' && c.mime.includes('vp9')) ? 'WebM (VP9)' : 'WebM (VP8)'
   const formatOptions: { format: ExportFormat; label: string; supported: boolean }[] = [
     { format: 'webm', label: webmLabel, supported: supported.some((c) => c.format === 'webm') },
     { format: 'mp4', label: 'MP4 (H.264)', supported: supported.some((c) => c.format === 'mp4') },
+    // post-v1.1.0 — HEVC when the browser exposes a real recording path
+    { format: 'mp4', label: 'MP4 (H.265/HEVC)', supported: hevcOk },
+    // offline mezzanine containers — muxed by hand, not realtime
+    { format: 'avi', label: 'AVI (MJPEG mezzanine)', supported: true },
+    { format: 'mov', label: 'MOV (MJPEG mezzanine)', supported: true },
   ]
   const qualityId = EXPORT_QUALITY_PRESETS.find((q) => q.bitrate === bitrate)?.id ?? 'custom'
   const selectedMime =
@@ -242,7 +267,7 @@ export function ExportDialog() {
       height: project.canvasHeight,
       fps: project.fps,
       bitrate,
-      format,
+      format: format === 'avi' || format === 'mov' ? 'mp4' : format, // bundles track MediaRecorder containers only
       audioKbps,
       burnIn,
     })
@@ -378,6 +403,29 @@ export function ExportDialog() {
 
     store.setExportState({ phase: 'recording', progress: 0 })
     try {
+      // post-v1.1.0 — AVI/MOV mezzanine: OFFLINE frame walk + hand muxing
+      // (no realtime recording; larger files, disclosed in the option label)
+      if (format === 'avi' || format === 'mov') {
+        const result = await exportMjpegContainer(useEditor.getState().project, {
+          format,
+          fps,
+          width: useEditor.getState().project.canvasWidth,
+          quality: maxQuality ? 0.92 : 0.82,
+          maxQuality,
+          title: embedMeta ? meta.title || originalProject.name : undefined,
+          onProgress: (p) => useEditor.getState().setExportState({ progress: p }),
+        })
+        useEditor.getState().setExportState({
+          phase: 'done',
+          url: URL.createObjectURL(result.blob),
+          sizeBytes: result.blob.size,
+          durationMs: result.durationMs,
+        })
+        announce(`Export finished — the download is ready in the export dialog`)
+        useEditor.getState().markExported()
+        toast.success(`${format.toUpperCase()} mezzanine — ${result.frames} frames · ${result.width}×${result.height} · offline mux (faster than real time)`, { duration: 6000 })
+        return
+      }
       const result = await startExport({
         fps,
         videoBitsPerSecond: bitrate,
@@ -440,6 +488,7 @@ export function ExportDialog() {
         format: audioFormat,
         mp3Kbps: mp3Kbps === '320' ? 320 : 192,
         loudnessTarget: loudnessTarget === 'off' ? null : Number(loudnessTarget),
+        metadata: embedMeta ? { ...meta, title: meta.title || project.name, creator: meta.creator || 'NovaCut Studio' } : undefined,
         onProgress: (p) => useEditor.getState().setExportState({ progress: p }),
       })
       const url = URL.createObjectURL(result.blob)
@@ -540,7 +589,7 @@ export function ExportDialog() {
       height: project.canvasHeight,
       fps,
       bitrate,
-      format,
+      format: format === 'avi' || format === 'mov' ? 'mp4' : format, // queue renders via MediaRecorder
       audioKbps,
       burnIn,
       skipCaptions: !burnCaptions,
@@ -921,6 +970,82 @@ export function ExportDialog() {
                   </SelectContent>
                 </Select>
               </div>
+            </div>
+
+            {/* post-v1.1.0 — device-optimized presets */}
+            <div className="space-y-1.5" data-nc-device-presets>
+              <Label className="text-[11px] text-muted-foreground">Device presets</Label>
+              <div className="flex flex-wrap gap-1.5">
+                {DEVICE_PRESETS.map((d) => (
+                  <button
+                    key={d.id}
+                    type="button"
+                    data-nc-device-preset={d.id}
+                    onClick={() => {
+                      const st = useEditor.getState()
+                      st.setCanvasSize(d.width, d.height)
+                      st.setFps(d.fps)
+                      setBitrate(d.bitrate)
+                      setFormat('mp4')
+                      setPresetId(null)
+                      setAppliedBundleId(null)
+                      toast.success(`${d.label} — ${d.width}×${d.height} · ${d.fps} fps · ${d.format.toUpperCase()}`)
+                    }}
+                    className="rounded-full border border-(--nc-line) bg-(--nc-panel) px-2.5 py-1 text-[10px] text-muted-foreground transition hover:border-emerald-400/50 hover:text-foreground"
+                  >
+                    {d.emoji} {d.label}
+                  </button>
+                ))}
+              </div>
+              <p className="text-[9px] leading-snug text-muted-foreground/75">
+                One tap sets resolution · fps · bitrate together (H.264/HEVC MP4 — device support depends on the player).
+              </p>
+            </div>
+
+            {/* post-v1.1.0 — source scaling + max render quality */}
+            <div className="grid grid-cols-2 gap-3" data-nc-quality-row>
+              <div className="space-y-1.5">
+                <Label className="text-[11px] text-muted-foreground">Source scaling</Label>
+                <Select value={sourceScaling} onValueChange={(v) => setSourceScaling(v as 'cover' | 'contain' | 'stretch')}>
+                  <SelectTrigger className="h-9 w-full text-xs">
+                    <SelectValue />
+                  </SelectTrigger>
+                  <SelectContent>
+                    <SelectItem value="cover" className="text-xs">Cover — fill, crop edges</SelectItem>
+                    <SelectItem value="contain" className="text-xs">Contain — letterbox</SelectItem>
+                    <SelectItem value="stretch" className="text-xs">Stretch — distort to fit</SelectItem>
+                  </SelectContent>
+                </Select>
+              </div>
+              <div className="space-y-1.5">
+                <Label className="text-[11px] text-muted-foreground">Max render quality</Label>
+                <div className="flex h-9 items-center gap-2 rounded-md border border-(--nc-line) bg-(--nc-panel) px-3" data-nc-max-quality-row>
+                  <Switch checked={maxQuality} onCheckedChange={setMaxQuality} aria-label="Max render quality" data-nc-max-quality-switch />
+                  <span className="text-[10px] text-muted-foreground/75">stepped downscale · high smoothing</span>
+                </div>
+              </div>
+            </div>
+            <p className="text-[9px] leading-snug text-muted-foreground/75">
+              Source scaling refits EVERY clip when the canvas size changes (one undo). Max quality affects the offline exports (AVI/MOV/GIF/PNG); video recording stays browser-managed.
+            </p>
+
+            {/* post-v1.1.0 — metadata embedding */}
+            <div className="space-y-2 rounded-lg border border-(--nc-line) bg-(--nc-panel-soft) p-2.5" data-nc-metadata>
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Metadata</span>
+                <span className="flex-1" />
+                <Switch checked={embedMeta} onCheckedChange={setEmbedMeta} aria-label="Embed metadata" data-nc-metadata-switch />
+              </div>
+              {embedMeta && (
+                <div className="grid grid-cols-2 gap-2">
+                  <Input value={meta.title ?? ''} onChange={(e) => setMeta((m) => ({ ...m, title: e.target.value }))} placeholder="Title" className="h-8 text-xs" data-nc-meta-title />
+                  <Input value={meta.creator ?? ''} onChange={(e) => setMeta((m) => ({ ...m, creator: e.target.value }))} placeholder="Creator" className="h-8 text-xs" data-nc-meta-creator />
+                  <Input value={meta.comment ?? ''} onChange={(e) => setMeta((m) => ({ ...m, comment: e.target.value }))} placeholder="Comment / rights" className="col-span-2 h-8 text-xs" data-nc-meta-comment />
+                  <p className="col-span-2 text-[9px] leading-snug text-muted-foreground/75">
+                    Embedded where the container allows: WAV INFO chunks · PNG tEXt · MOV/AVI title. MediaRecorder streams (WebM/MP4) take no metadata — disclosed.
+                  </p>
+                </div>
+              )}
             </div>
 
             {/* audio track + burn-in */}

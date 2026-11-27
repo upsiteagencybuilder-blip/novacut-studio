@@ -1513,18 +1513,48 @@ export async function renderProjectAudio(
 
 /* ---------------- encoders ---------------- */
 
-/** Encode an AudioBuffer as a 16-bit PCM WAV with the buffer's real channel count. */
-export function encodeWav(buffer: AudioBuffer): Blob {
+/** Metadata embedded in WAV INFO chunks (and PNG tEXt / export dialogs). */
+export interface ExportMetadata {
+  title?: string
+  creator?: string
+  comment?: string
+}
+
+/**
+ * Encode an AudioBuffer as a 16-bit PCM WAV. With `metadata`, a LIST INFO
+ * chunk (INAM/IART/ICMT) is written between the fmt and data chunks — real
+ * container metadata readers (ffprobe, VLC, DAWs) can read back.
+ */
+export function encodeWav(buffer: AudioBuffer, metadata?: ExportMetadata): Blob {
   const channels = Math.min(2, buffer.numberOfChannels)
   const frames = buffer.length
   const dataBytes = frames * channels * 2
-  const out = new ArrayBuffer(44 + dataBytes)
+
+  // optional LIST INFO chunk (even-padded, 4-byte aligned values)
+  let infoChunk: number[] | null = null
+  if (metadata && (metadata.title || metadata.creator || metadata.comment)) {
+    const fields: Array<{ id: string; value: string }> = []
+    if (metadata.title) fields.push({ id: 'INAM', value: metadata.title })
+    if (metadata.creator) fields.push({ id: 'IART', value: metadata.creator })
+    if (metadata.comment) fields.push({ id: 'ICMT', value: metadata.comment })
+    const info: number[] = [...fourccArr('INFO')]
+    for (const f of fields) {
+      const val = Array.from(f.value).map((c) => c.charCodeAt(0))
+      const size = val.length + (val.length % 2) // null terminator + even pad
+      info.push(...fourccArr(f.id), ...u32leArr(size), ...val, 0)
+      if (val.length % 2 === 1) info.push(0)
+    }
+    infoChunk = [...fourccArr('LIST'), ...u32leArr(info.length), ...info]
+  }
+
+  const headerSize = 44 + (infoChunk ? infoChunk.length : 0)
+  const out = new ArrayBuffer(headerSize + dataBytes)
   const view = new DataView(out)
   const writeString = (offset: number, text: string) => {
     for (let i = 0; i < text.length; i++) view.setUint8(offset + i, text.charCodeAt(i))
   }
   writeString(0, 'RIFF')
-  view.setUint32(4, 36 + dataBytes, true)
+  view.setUint32(4, out.byteLength - 8, true)
   writeString(8, 'WAVE')
   writeString(12, 'fmt ')
   view.setUint32(16, 16, true)
@@ -1534,11 +1564,15 @@ export function encodeWav(buffer: AudioBuffer): Blob {
   view.setUint32(28, buffer.sampleRate * channels * 2, true)
   view.setUint16(32, channels * 2, true)
   view.setUint16(34, 16, true)
-  writeString(36, 'data')
-  view.setUint32(40, dataBytes, true)
+  let offset = 36
+  if (infoChunk) {
+    for (const b of infoChunk) view.setUint8(offset++, b)
+  }
+  writeString(offset, 'data')
+  view.setUint32(offset + 4, dataBytes, true)
+  offset += 8
   const chans: Float32Array[] = []
   for (let c = 0; c < channels; c++) chans.push(buffer.getChannelData(c))
-  let offset = 44
   for (let i = 0; i < frames; i++) {
     for (let c = 0; c < channels; c++) {
       const v = clamp(chans[c][i], -1, 1)
@@ -1547,6 +1581,73 @@ export function encodeWav(buffer: AudioBuffer): Blob {
     }
   }
   return new Blob([out], { type: 'audio/wav' })
+}
+
+function fourccArr(s: string): Uint8Array {
+  const out = new Uint8Array(4)
+  for (let i = 0; i < 4; i++) out[i] = s.charCodeAt(i) & 0xff
+  return out
+}
+function u32leArr(v: number): number[] {
+  return [v & 0xff, (v >>> 8) & 0xff, (v >>> 16) & 0xff, (v >>> 24) & 0xff]
+}
+
+/**
+ * Inject tEXt metadata chunks into a PNG buffer (before IEND) — real PNG
+ * metadata readable by image tools. Title/creator/comment → Title/Author/
+ * Description keywords.
+ */
+export function injectPngMetadata(png: Uint8Array, meta: ExportMetadata): Uint8Array {
+  const enc = new TextEncoder()
+  const fields: Array<[string, string]> = []
+  if (meta.title) fields.push(['Title', meta.title])
+  if (meta.creator) fields.push(['Author', meta.creator])
+  if (meta.comment) fields.push(['Description', meta.comment])
+  if (!fields.length) return png
+  const chunks: Uint8Array[] = []
+  for (const [key, value] of fields) {
+    const data = new Uint8Array([...enc.encode(key), 0, ...enc.encode(value)])
+    const size = 12 + data.length
+    const chunk = new Uint8Array(size)
+    const dv = new DataView(chunk.buffer)
+    dv.setUint32(0, data.length)
+    chunk.set(enc.encode('tEXt'), 4)
+    chunk.set(data, 8)
+    dv.setUint32(8 + data.length, crc32(chunk.subarray(4, 8 + data.length)))
+    chunks.push(chunk)
+  }
+  // find IEND and splice
+  const dv0 = new DataView(png.buffer, png.byteOffset, png.byteLength)
+  let iendAt = -1
+  for (let off = 8; off + 8 <= png.length; ) {
+    const len = dv0.getUint32(off)
+    const type = String.fromCharCode(png[off + 4], png[off + 5], png[off + 6], png[off + 7])
+    if (type === 'IEND') {
+      iendAt = off
+      break
+    }
+    off += 12 + len
+  }
+  if (iendAt < 0) return png
+  const inserted = chunks.reduce((a, c) => a + c.length, 0)
+  const out = new Uint8Array(png.length + inserted)
+  out.set(png.subarray(0, iendAt), 0)
+  let w = iendAt
+  for (const c of chunks) {
+    out.set(c, w)
+    w += c.length
+  }
+  out.set(png.subarray(iendAt), w)
+  return out
+}
+
+function crc32(bytes: Uint8Array): number {
+  let c = 0xffffffff
+  for (let i = 0; i < bytes.length; i++) {
+    c ^= bytes[i]
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1
+  }
+  return (c ^ 0xffffffff) >>> 0
 }
 
 /** Encode an AudioBuffer as MP3 (lame) at the requested bitrate. */

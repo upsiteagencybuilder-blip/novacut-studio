@@ -704,6 +704,12 @@ export interface Project {
    * before the master, live and in the offline mixdown.
    */
   buses?: Record<string, number>
+  /**
+   * Source scaling policy (post-v1.1.0) — how every clip fills the canvas
+   * when the sequence size changes: cover (default) / contain (letterbox) /
+   * stretch. Applied to ALL clips at once by setSourceScaling.
+   */
+  sourceScaling?: 'cover' | 'contain' | 'stretch'
   /** colored labeled ruler pins — persists with the project (undoable) */
   markers?: TimelineMarker[]
   createdAt: number

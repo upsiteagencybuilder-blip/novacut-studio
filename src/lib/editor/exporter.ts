@@ -7,6 +7,7 @@
 import { getEngine } from './engine'
 import type { WatermarkPosition } from './branding'
 import { encodeMp3, encodeWav, measureIntegratedLufs, renderProjectAudio } from './audio-mix'
+import type { ExportMetadata } from './audio-mix'
 import type { MediaAssetRuntime, Project } from './types'
 
 export interface ExportOptions {
@@ -14,6 +15,8 @@ export interface ExportOptions {
   videoBitsPerSecond: number
   /** preferred container: 'webm' | 'mp4' — falls back to what the browser supports */
   format?: 'webm' | 'mp4'
+  /** exact mime override (e.g. an HEVC path the probe found) — wins over format */
+  mimeType?: string
   /** audio track bitrate for the recorded file (default 128 kbps) */
   audioBitsPerSecond?: number
   /** burn a running timecode into the picture (review copies) */
@@ -46,7 +49,32 @@ export function supportedExportMimeTypes(): { mime: string; format: 'webm' | 'mp
     { mime: 'video/mp4;codecs=avc1.42E01E,mp4a.40.2', format: 'mp4' },
     { mime: 'video/mp4', format: 'mp4' },
   ]
-  return all.filter((c) => MediaRecorder.isTypeSupported(c.mime))
+  const supported = all.filter((c) => MediaRecorder.isTypeSupported(c.mime))
+  // post-v1.1.0 — HEVC where the browser actually exposes a recording path
+  const hevcCandidates = [
+    'video/mp4;codecs=hvc1.1.6.L93.B0,mp4a.40.2',
+    'video/mp4;codecs=hev1.1.6.L93.B0,mp4a.40.2',
+    'video/mp4;codecs=hvc1',
+    'video/mp4;codecs=hev1',
+  ]
+  for (const mime of hevcCandidates) {
+    if (MediaRecorder.isTypeSupported(mime)) {
+      supported.push({ mime, format: 'mp4' })
+      break
+    }
+  }
+  return supported
+}
+
+/** Whether the browser exposes a real HEVC (H.265) recording path. */
+export function hevcSupported(): boolean {
+  if (typeof MediaRecorder === 'undefined') return false
+  return (
+    MediaRecorder.isTypeSupported('video/mp4;codecs=hvc1.1.6.L93.B0,mp4a.40.2') ||
+    MediaRecorder.isTypeSupported('video/mp4;codecs=hev1.1.6.L93.B0,mp4a.40.2') ||
+    MediaRecorder.isTypeSupported('video/mp4;codecs=hvc1') ||
+    MediaRecorder.isTypeSupported('video/mp4;codecs=hev1')
+  )
 }
 
 function pickMimeType(preferred?: 'webm' | 'mp4'): string {
@@ -88,7 +116,7 @@ export async function startExport(opts: ExportOptions): Promise<ExportResult> {
   if (!stream) throw new Error('Canvas is not ready for export')
   if (!stream.getVideoTracks().length) throw new Error('No video track available')
 
-  const mimeType = pickMimeType(opts.format)
+  const mimeType = opts.mimeType ?? pickMimeType(opts.format)
   const chunks: BlobPart[] = []
   const recorder = new MediaRecorder(stream, {
     mimeType,
@@ -168,6 +196,8 @@ export interface AudioExportOptions {
   mp3Kbps?: 128 | 192 | 320
   /** Day 30 — normalize the mix to this integrated LUFS target (two-pass; null = off) */
   loudnessTarget?: number | null
+  /** post-v1.1.0 — embed a LIST INFO chunk in the WAV (title/creator/comment) */
+  metadata?: ExportMetadata
   onProgress?: (p: number) => void
 }
 
@@ -219,7 +249,7 @@ export async function exportProjectAudio(
     opts.onProgress?.(1)
     return { blob, mimeType: 'audio/mpeg', extension: 'mp3', durationSec: buffer.duration, lufs, loudnessGainDb }
   }
-  const blob = encodeWav(buffer)
+  const blob = encodeWav(buffer, opts.metadata)
   opts.onProgress?.(1)
   return { blob, mimeType: 'audio/wav', extension: 'wav', durationSec: buffer.duration, lufs, loudnessGainDb }
 }
