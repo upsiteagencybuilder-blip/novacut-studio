@@ -918,7 +918,10 @@ export function ExportDialog() {
                   </SelectTrigger>
                   <SelectContent>
                     {formatOptions.map((f) => (
-                      <SelectItem key={f.format} value={f.format} disabled={!f.supported} className="text-xs">
+                      // key includes the label — the two MP4 rows (H.264 / HEVC
+                      // probe) share the 'mp4' value by design, so the bare
+                      // format id would collide as a React key
+                      <SelectItem key={f.format + f.label} value={f.format} disabled={!f.supported} className="text-xs">
                         {f.label}
                         {!f.supported && ' — not supported'}
                       </SelectItem>

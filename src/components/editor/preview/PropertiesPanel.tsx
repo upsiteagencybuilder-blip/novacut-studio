@@ -62,6 +62,10 @@ import {
   X,
   type LucideIcon,
 } from 'lucide-react'
+import { CollapsibleSection, SliderRow, usePropsSectionFocus } from './PropertiesPanel-shared'
+import { SecondarySection } from './SecondarySection'
+import type { PropsSectionId } from './PropertiesPanel-shared'
+export type { PropsSectionId } from './PropertiesPanel-shared'
 import { useEditor } from '@/lib/editor/store'
 import { getEngine } from '@/lib/editor/engine'
 import { transitionPairsForTrack } from '@/lib/editor/transitionBridge'
@@ -80,7 +84,9 @@ import {
 } from '@/lib/editor/constants'
 import { recordFontFamily } from '@/lib/editor/smart-defaults'
 import { looksLikeSolidBackdrop } from '@/lib/editor/bg-detect'
-import { clamp, computeHistogram, computeLumaWaveform, defaultSpeedRamp, evalCurveAt, formatTimecode, KEYFRAME_PROPERTIES, levelToDbfs, normalizeGainFor, rampMultAt, round2, SPEED_RAMP_PRESETS, uid } from '@/lib/editor/utils'
+import { clamp, computeHistogram, computeLumaWaveform, defaultSpeedRamp, evalCurveAt, formatTimecode, KEYFRAME_PROPERTIES, levelToDbfs, normalizeGainFor, rampMultAt, round2, SPEED_RAMP_PRESETS, uid, bakeGradeToCube } from '@/lib/editor/utils'
+import { frameStats, newColorSecondary, rgbToHsl } from '@/lib/editor/color-science'
+import { applyCustomBlend, isCustomBlendMode } from '@/lib/editor/blend-kernels'
 import { BUILTIN_LUTS } from '@/lib/editor/builtin-luts'
 import { VOICE_FX_PRESETS, matchVoicePreset, type VoiceFxPreset } from '@/lib/editor/voice-presets'
 import { EQ10_FREQS, encodeWav } from '@/lib/editor/audio-mix'
@@ -219,66 +225,12 @@ const fmtHz = (v: number) => (v >= 1000 ? `${Math.round(v / 100) / 10}kHz` : `${
 
 /* ================================================================ section deep-links */
 
-/**
- * Deep-link target ids shared with the Pro Toolkit catalog actions
- * (open-properties-*). Requested via the `nc-props-section` event or the
- * `__ncPropsSectionRequest` pending flag (covers the mobile-sheet mount race).
- */
-export type PropsSectionId = 'filters' | 'grade' | 'curves' | 'wheels' | 'lut' | 'scopes' | 'chroma' | 'animation' | 'speed-ramp' | 'audiofx' | 'media' | 'transform' | 'adjustment' | 'text'
 
 /**
  * Focus a section on a properties deep-link: expands (via callback), scrolls
  * into view and flashes a highlight ring. Returns a ref to attach to the
  * section element.
  */
-function usePropsSectionFocus(
-  sectionId: PropsSectionId | PropsSectionId[] | undefined,
-  onTarget?: () => void
-) {
-  const ref = useRef<HTMLElement | null>(null)
-  const cbRef = useRef(onTarget)
-  useEffect(() => {
-    cbRef.current = onTarget
-  })
-
-  useEffect(() => {
-    if (!sectionId) return
-    const ids = Array.isArray(sectionId) ? sectionId : [sectionId]
-    let flashTimer: number | undefined
-    const focus = () => {
-      cbRef.current?.()
-      window.setTimeout(() => {
-        const el = ref.current
-        if (!el) return
-        el.scrollIntoView({ behavior: 'smooth', block: 'start' })
-        el.classList.remove('nc-section-flash')
-        // restart the animation even when the same section is targeted twice
-        void el.offsetWidth
-        el.classList.add('nc-section-flash')
-        window.clearTimeout(flashTimer)
-        flashTimer = window.setTimeout(() => el.classList.remove('nc-section-flash'), 1700)
-      }, 60)
-    }
-    const onEvt = (e: Event) => {
-      if (ids.includes((e as CustomEvent<string>).detail as PropsSectionId)) focus()
-    }
-    window.addEventListener('nc-props-section', onEvt)
-    // mount race: the request fired before this panel (mobile sheet) mounted
-    const w = window as unknown as { __ncPropsSectionRequest?: string }
-    if (w.__ncPropsSectionRequest && ids.includes(w.__ncPropsSectionRequest as PropsSectionId)) {
-      w.__ncPropsSectionRequest = undefined
-      focus()
-    }
-    return () => {
-      window.removeEventListener('nc-props-section', onEvt)
-      window.clearTimeout(flashTimer)
-    }
-  }, [Array.isArray(sectionId) ? sectionId.join('|') : sectionId])
-
-  return ref
-}
-
-/** color inputs only accept #rgb/#rrggbb — normalize anything else */
 function toHexInput(v: string): string {
   const s = v.trim()
   if (/^#[0-9a-f]{6}$/i.test(s)) return s
@@ -368,90 +320,6 @@ function recolorWithAlpha(hex: string, alpha: number): string {
 }
 
 /* ================================================================ shared row helpers */
-
-function SliderRow({
-  label,
-  min,
-  max,
-  step,
-  value,
-  onChange,
-  format,
-  accessory,
-}: {
-  label: string
-  min: number
-  max: number
-  step: number
-  value: number
-  onChange: (v: number) => void
-  format?: (v: number) => string
-  /** optional right-side control (e.g. keyframe diamond) */
-  accessory?: ReactNode
-}) {
-  /* UX60 Phase 7 (Days 53–54) — interaction latency: every pointermove used
-     to push a store commit (full panel + timeline + preview re-render per
-     move). Now the thumb + readout run on a LOCAL value (only this row
-     re-renders — instant at pointer speed), the store commits are throttled
-     to ~15Hz during the drag (the monitor-meter cadence — still live in the
-     preview canvas), and the exact final value commits on release. History
-     stays ONE undo step via the store's 900ms same-label dedupe. */
-  const [drag, setDrag] = useState<number | null>(null)
-  const pendingRef = useRef<number | null>(null)
-  const timerRef = useRef<number | null>(null)
-  const lastCommitRef = useRef(0)
-  useEffect(
-    () => () => {
-      if (timerRef.current !== null) window.clearTimeout(timerRef.current)
-    },
-    [],
-  )
-  const commitThrottled = (v: number) => {
-    pendingRef.current = v
-    if (timerRef.current !== null) return
-    const wait = Math.max(0, 66 - (performance.now() - lastCommitRef.current))
-    timerRef.current = window.setTimeout(() => {
-      timerRef.current = null
-      lastCommitRef.current = performance.now()
-      const p = pendingRef.current
-      pendingRef.current = null
-      if (p !== null) onChange(p)
-    }, wait)
-  }
-  const commitFinal = (v: number) => {
-    if (timerRef.current !== null) {
-      window.clearTimeout(timerRef.current)
-      timerRef.current = null
-    }
-    pendingRef.current = null
-    setDrag(null)
-    onChange(v)
-  }
-  // clamp only what the thumb shows — the real value may exceed the range (e.g. corner-drag scale)
-  const safe = drag ?? Math.min(Math.max(value, min), max)
-  return (
-    <div className="flex items-center gap-2">
-      <span className="w-14 shrink-0 text-[11px] text-muted-foreground">{label}</span>
-      <Slider
-        className="h-4 flex-1"
-        min={min}
-        max={max}
-        step={step}
-        value={[safe]}
-        onValueChange={(v) => {
-          const next = v[0] ?? min
-          setDrag(next)
-          commitThrottled(next)
-        }}
-        onValueCommit={(v) => commitFinal(v[0] ?? min)}
-      />
-      {accessory}
-      <span className="w-10 shrink-0 text-right font-mono text-[10px] tabular-nums text-foreground/70">
-        {format ? format(drag ?? value) : fmtNum(drag ?? value)}
-      </span>
-    </div>
-  )
-}
 
 function SelectRow({
   label,
@@ -1143,64 +1011,6 @@ function StickerSection({ clip }: { clip: Clip }) {
 type KeyframePropMeta = (typeof KEYFRAME_PROPERTIES)[number]
 
 /** Collapsible section shell matching the static `Section` styling */
-function CollapsibleSection({
-  title,
-  icon: Icon,
-  open,
-  onOpenChange,
-  onReset,
-  hint,
-  sectionId,
-  children,
-}: {
-  title: string
-  icon: LucideIcon
-  open: boolean
-  onOpenChange: (open: boolean) => void
-  onReset?: () => void
-  hint?: string
-  /** deep-link target for Pro Toolkit `open-properties-*` actions */
-  sectionId?: PropsSectionId
-  children: ReactNode
-}) {
-  const ref = usePropsSectionFocus(sectionId, () => onOpenChange(true))
-  const l = useLabel()
-  return (
-    <Collapsible open={open} onOpenChange={onOpenChange}>
-      <section ref={ref} data-nc-section="collapsible" className="rounded-xl border border-(--nc-line) bg-(--nc-panel-soft)">
-        <div className="flex items-center gap-1.5 px-3 py-2.5" data-nc-section-head>
-          <CollapsibleTrigger className="flex min-w-0 flex-1 items-center gap-1.5 text-left">
-            <Icon className="h-[13px] w-[13px] shrink-0 text-muted-foreground" />
-            <h3 className="text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">{l(title)}</h3>
-            <ChevronDown
-              className={cn(
-                'ml-auto h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform',
-                open && 'rotate-180'
-              )}
-            />
-          </CollapsibleTrigger>
-          {onReset && (
-            <button
-              type="button"
-              title={`Reset ${title.toLowerCase()}`}
-              onClick={onReset}
-              className="rounded-md p-1 text-muted-foreground transition-colors hover:bg-(--nc-panel) hover:text-foreground"
-            >
-              <RotateCcw className="h-3 w-3" />
-            </button>
-          )}
-        </div>
-        <CollapsibleContent>
-          <div className="space-y-3 px-3 pb-3" data-nc-section-body>
-            {hint && <p className="text-[10px] leading-snug text-muted-foreground/75">{hint}</p>}
-            {children}
-          </div>
-        </CollapsibleContent>
-      </section>
-    </Collapsible>
-  )
-}
-
 function KeyframeRow({
   clipId,
   kf,
@@ -1669,25 +1479,102 @@ const BLEND_LOOKS: Array<{ id: string; name: string; blend: BlendMode; base: str
 /** every canvas blend mode grouped the way grade tools present them */
 const BLEND_FAMILIES: Array<{ label: string; modes: BlendMode[] }> = [
   { label: 'Normal', modes: ['source-over'] },
-  { label: 'Darken', modes: ['multiply', 'darken', 'color-burn'] },
+  { label: 'Darken', modes: ['multiply', 'darken', 'color-burn', 'linear-burn'] },
   { label: 'Lighten', modes: ['screen', 'lighten', 'color-dodge', 'lighter'] },
-  { label: 'Contrast', modes: ['overlay', 'soft-light', 'hard-light'] },
-  { label: 'Comparative', modes: ['difference', 'exclusion'] },
+  { label: 'Contrast', modes: ['overlay', 'soft-light', 'hard-light', 'vivid-light', 'linear-light', 'pin-light', 'hard-mix'] },
+  { label: 'Comparative', modes: ['difference', 'exclusion', 'subtract', 'divide'] },
   { label: 'Color', modes: ['hue', 'saturation', 'color', 'luminosity'] },
+  { label: 'Picker + dither', modes: ['darker-color', 'lighter-color', 'dissolve'] },
 ]
 
 /** shared demo gradients for the per-mode chips — one base + one top so families stay comparable */
 const BLEND_CHIP_BASE = 'linear-gradient(135deg,#cbd5e1,#64748b)'
 const BLEND_CHIP_TOP = 'linear-gradient(135deg,#f97316,#7c3aed)'
 
-/** canvas → CSS blend naming ('lighter' is canvas-only; CSS calls it plus-lighter) */
+/** canvas → CSS blend naming ('lighter' is canvas-only; CSS calls it plus-lighter).
+ *  Batch 3: pixel-kernel modes have NO CSS equivalent — BlendSwatch routes them
+ *  to KernelSwatch (real canvas math) before ever calling this, so 'normal' is
+ *  an unreachable-in-practice fallback that keeps the CSS union honest. */
 function cssBlend(mode: BlendMode): CSSProperties['mixBlendMode'] {
   if (mode === 'lighter') return 'plus-lighter'
   if (mode === 'source-over') return 'normal'
-  return mode
+  switch (mode) {
+    case 'dissolve':
+    case 'linear-burn':
+    case 'darker-color':
+    case 'lighter-color':
+    case 'vivid-light':
+    case 'linear-light':
+    case 'pin-light':
+    case 'hard-mix':
+    case 'subtract':
+    case 'divide':
+      return 'normal'
+    default:
+      return mode
+  }
+}
+
+/** two-stop endpoint colors behind BLEND_CHIP_BASE / BLEND_CHIP_TOP (135° ramp) */
+const KERNEL_CHIP_BASE = ['#cbd5e1', '#64748b'] as const
+const KERNEL_CHIP_TOP = ['#f97316', '#7c3aed'] as const
+
+/**
+ * Batch 3 — real-kernel swatch: the two chip gradients composited through
+ * blend-kernels.ts on a tiny canvas. CSS mix-blend-mode cannot express these
+ * modes, so the swatch runs the same deterministic math the engine runs.
+ */
+function KernelSwatch({ mode, className }: { mode: BlendMode; className?: string }) {
+  const ref = useRef<HTMLCanvasElement | null>(null)
+  useEffect(() => {
+    const c = ref.current
+    if (!c) return
+    const ctx = c.getContext('2d')
+    if (!ctx) return
+    const w = c.width
+    const h = c.height
+    const hex = (s: string): [number, number, number] => {
+      const m = /^#?([a-f\d]{6})$/i.exec(s.trim())
+      const v = parseInt(m ? m[1] : '000000', 16)
+      return [(v >> 16) & 255, (v >> 8) & 255, v & 255]
+    }
+    const [b0, b1] = KERNEL_CHIP_BASE.map(hex)
+    const [t0, t1] = KERNEL_CHIP_TOP.map(hex)
+    const bd = ctx.createImageData(w, h)
+    const ly = ctx.createImageData(w, h)
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const t = (x + y) / Math.max(1, w + h - 2) // 135° ramp, like the CSS chips
+        const i = (y * w + x) * 4
+        bd.data[i] = Math.round(b0[0] + (b1[0] - b0[0]) * t)
+        bd.data[i + 1] = Math.round(b0[1] + (b1[1] - b0[1]) * t)
+        bd.data[i + 2] = Math.round(b0[2] + (b1[2] - b0[2]) * t)
+        bd.data[i + 3] = 255
+        ly.data[i] = Math.round(t0[0] + (t1[0] - t0[0]) * t)
+        ly.data[i + 1] = Math.round(t0[1] + (t1[1] - t0[1]) * t)
+        ly.data[i + 2] = Math.round(t0[2] + (t1[2] - t0[2]) * t)
+        ly.data[i + 3] = 255
+      }
+    }
+    const out = applyCustomBlend(bd, ly, mode)
+    ctx.putImageData(out, 0, 0)
+  }, [mode])
+  return <canvas ref={ref} width={40} height={40} className={cn('block h-full w-full rounded-[inherit]', className)} aria-hidden />
 }
 
 function BlendSwatch({ base, top, blend, className }: { base: string; top: string; blend: BlendMode; className?: string }) {
+  if (isCustomBlendMode(blend)) {
+    // batch 3 — pixel-kernel modes have no CSS equivalent: render the REAL
+    // kernel on a tiny canvas instead of a mix-blend-mode layer
+    return (
+      <span
+        className={cn('relative block overflow-hidden rounded-md border border-(--nc-line)', className)}
+        aria-hidden
+      >
+        <KernelSwatch mode={blend} />
+      </span>
+    )
+  }
   return (
     <span
       className={cn('relative block overflow-hidden rounded-md border border-(--nc-line)', className)}
@@ -1767,7 +1654,7 @@ function BlendSection({ clip }: { clip: Clip }) {
         ))}
       </div>
       <p className="text-[10px] leading-snug text-muted-foreground/75">
-        How this clip composites over the layers beneath it — swatches are live mix-blend-mode previews. Tap Normal to reset.
+        How this clip composites over the layers beneath it — swatches are live previews (CSS mix-blend-mode, and the real pixel kernel on a canvas for the extended modes). Tap Normal to reset.
       </p>
     </CollapsibleSection>
   )
@@ -1780,6 +1667,42 @@ function ChromaSection({ clip }: { clip: Clip }) {
   const [autoBusy, setAutoBusy] = useState(false)
   const ck = clip.chromaKey ?? DEFAULT_CHROMA_KEY
   const patch = (p: Partial<ChromaKey>) => updateClip(clip.id, { chromaKey: p }, `chroma-${clip.id}`)
+  const keyer = ck.keyer ?? 'classic'
+
+  /* batch 3 — Pro wall keyer cards deep-link here: flip the engine in one tap */
+  useEffect(() => {
+    const onSelect = (e: Event) => {
+      const k = (e as CustomEvent<string>).detail
+      if (k === 'classic' || k === 'ultra' || k === 'delta' || k === 'linear' || k === 'difference') {
+        updateClip(clip.id, { chromaKey: { keyer: k } }, `chroma-keyer-${k}`)
+      }
+    }
+    window.addEventListener('nc-keyer-select', onSelect)
+    return () => window.removeEventListener('nc-keyer-select', onSelect)
+  }, [clip.id, updateClip])
+
+  /* batch 3 — difference keyer: capture the composited frame as the clean plate */
+  const capturePlate = () => {
+    try {
+      const engine = getEngine()
+      const dims = engine?.getSampleDims?.(320)
+      const px = engine?.sampleFrame?.(320)
+      if (!engine || !dims || !px || px.length < dims.w * dims.h * 4) {
+        toast.error('Could not sample the frame — move the playhead over the clip')
+        return
+      }
+      const c = document.createElement('canvas')
+      c.width = dims.w
+      c.height = dims.h
+      const ctx2d = c.getContext('2d')
+      if (!ctx2d) return
+      ctx2d.putImageData(new ImageData(new Uint8ClampedArray(px), dims.w, dims.h), 0, 0)
+      patch({ plateDataUrl: c.toDataURL('image/jpeg', 0.72), plateTolerance: ck.plateTolerance ?? 0.12 })
+      toast.success('Clean plate captured — pixels that changed against it will key out')
+    } catch {
+      toast.error('Plate capture failed on this device')
+    }
+  }
 
   const runAuto = () => {
     if (clip.kind !== 'video' && clip.kind !== 'image') {
@@ -1835,8 +1758,87 @@ function ChromaSection({ clip }: { clip: Clip }) {
         <span className="flex-1 text-[10px] text-muted-foreground/70">key out the backdrop</span>
         <Switch checked={ck.enabled} onCheckedChange={(on) => patch({ enabled: on })} />
       </div>
+      {/* batch 3 — standalone spill suppressor: no key required */}
+      <div className="rounded-lg border border-(--nc-line) bg-(--nc-panel-strong) p-2" data-nc-spill-suppress>
+        <div className="flex items-center gap-2">
+          <span className="min-w-0 flex-1 truncate text-[11px] font-semibold text-foreground/90">Spill suppressor</span>
+          <span className="text-[9px] text-muted-foreground/75">no key needed</span>
+          <Switch
+            checked={!!clip.spillSuppress?.enabled}
+            onCheckedChange={(on) =>
+              updateClip(
+                clip.id,
+                { spillSuppress: { enabled: on, color: clip.spillSuppress?.color ?? '#00b140', amount: clip.spillSuppress?.amount ?? 0.8 } },
+                `spill-${clip.id}`
+              )
+            }
+          />
+        </div>
+        {clip.spillSuppress?.enabled && (
+          <>
+            <ColorField
+              label="Cast color"
+              value={clip.spillSuppress.color}
+              onChange={(v) =>
+                updateClip(clip.id, { spillSuppress: { enabled: true, color: v, amount: clip.spillSuppress!.amount } }, `spill-${clip.id}`)
+              }
+            />
+            <SliderRow
+              label="Amount"
+              min={0}
+              max={1}
+              step={0.01}
+              value={clip.spillSuppress.amount}
+              onChange={(v) =>
+                updateClip(clip.id, { spillSuppress: { enabled: true, color: clip.spillSuppress!.color, amount: v } }, `spill-${clip.id}`)
+              }
+              format={fmtPct}
+            />
+          </>
+        )}
+      </div>
       {ck.enabled && (
         <>
+          {/* batch 3 — keyer engine selector */}
+          <div role="group" aria-label="Keyer engine" data-nc-keyer-engine className="flex flex-wrap gap-1">
+            {([
+              { id: 'classic', label: 'Classic' },
+              { id: 'ultra', label: 'Ultra' },
+              { id: 'delta', label: 'Delta' },
+              { id: 'linear', label: 'Linear' },
+              { id: 'difference', label: 'Diff' },
+            ] as const).map((k) => {
+              const active = keyer === k.id
+              return (
+                <button
+                  key={k.id}
+                  type="button"
+                  data-nc-keyer-engine={k.id}
+                  aria-pressed={active}
+                  onClick={() => patch({ keyer: k.id })}
+                  className={cn(
+                    'rounded-full border px-2.5 py-1 text-[10px] font-semibold transition',
+                    active
+                      ? 'nc-gradient border-transparent text-white'
+                      : 'border-(--nc-line) bg-(--nc-panel) text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {k.label}
+                </button>
+              )
+            })}
+          </div>
+          <p className="text-[10px] leading-snug text-muted-foreground/75">
+            {keyer === 'ultra'
+              ? 'Ultra — the color-distance matte plus automatic spill suppression and screen-colored light wrap on the subject edges.'
+              : keyer === 'delta'
+                ? 'Delta — the closest of the key color and your extra screen samples decides the matte, for uneven or multi-colored screens.'
+                : keyer === 'linear'
+                  ? 'Linear — axis-aligned (per-channel) color distance, with an optional second match target and tolerance.'
+                  : keyer === 'difference'
+                    ? 'Difference — pixels that changed against the captured clean plate survive; the plate explains the backdrop.'
+                    : 'Classic — the original euclidean color-distance key.'}
+          </p>
           <div className="flex items-center gap-2">
             <ColorField label="Key color" value={ck.color} onChange={(v) => patch({ color: v })} />
             <div className="flex gap-1" role="group" aria-label="Common screen colors">
@@ -1896,6 +1898,171 @@ function ChromaSection({ clip }: { clip: Clip }) {
             onChange={(v) => patch({ spill: v })}
             format={fmtPct}
           />
+          {/* batch 3 — Ultra: light wrap + auto spill */}
+          {keyer === 'ultra' && (
+            <div data-nc-ultra-extra>
+              <SliderRow
+                label="Light wrap"
+                min={0}
+                max={1}
+                step={0.01}
+                value={ck.lightWrap ?? 0}
+                onChange={(v) => patch({ lightWrap: v })}
+                format={fmtPct}
+              />
+              <div className="flex items-center gap-2">
+                <span className="w-14 shrink-0 text-[11px] text-muted-foreground">Auto spill</span>
+                <span className="flex-1 text-[10px] text-muted-foreground/70">despill survivors automatically</span>
+                <Switch checked={!!ck.autoSpill} onCheckedChange={(on) => patch({ autoSpill: on })} />
+              </div>
+            </div>
+          )}
+          {/* batch 3 — Delta: extra screen samples */}
+          {keyer === 'delta' && (
+            <div className="rounded-lg border border-(--nc-line) bg-(--nc-panel-strong) p-2" data-nc-delta-samples>
+              <p className="mb-1 text-[10px] font-semibold text-foreground/85">Extra screen samples</p>
+              <p className="mb-1.5 text-[9px] text-muted-foreground/75">
+                The closest match of key color + these samples keys out — for uneven or multi-colored backdrops.
+              </p>
+              {[0, 1].map((idx) => {
+                const s = (ck.samples ?? [])[idx] ?? ''
+                return (
+                  <div key={idx} className="flex items-center gap-2">
+                    <ColorField
+                      label={`Sample ${idx + 1}`}
+                      value={s || '#1a1a2e'}
+                      onChange={(v) => {
+                        const arr = [...(ck.samples ?? [])]
+                        arr[idx] = v
+                        patch({ samples: arr })
+                      }}
+                    />
+                    {s && (
+                      <button
+                        type="button"
+                        className="text-[9px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                        onClick={() => {
+                          const arr = (ck.samples ?? []).filter((_, i) => i !== idx)
+                          patch({ samples: arr })
+                        }}
+                      >
+                        clear sample {idx + 1}
+                      </button>
+                    )}
+                  </div>
+                )
+              })}
+            </div>
+          )}
+          {/* batch 3 — Linear: match color */}
+          {keyer === 'linear' && (
+            <div className="rounded-lg border border-(--nc-line) bg-(--nc-panel-strong) p-2" data-nc-linear-match>
+              <p className="mb-1 text-[10px] font-semibold text-foreground/85">Match color</p>
+              <p className="mb-1.5 text-[9px] text-muted-foreground/75">
+                A second key target with its own tolerance — catches shading variation the main color misses.
+              </p>
+              <ColorField label="Match" value={ck.matchColor ?? '#0f172a'} onChange={(v) => patch({ matchColor: v })} />
+              <SliderRow
+                label="Match tol."
+                min={0}
+                max={1}
+                step={0.01}
+                value={ck.matchTolerance ?? 0.3}
+                onChange={(v) => patch({ matchTolerance: v })}
+                format={fmtPct}
+              />
+              {ck.matchColor && (
+                <button
+                  type="button"
+                  className="text-[9px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                  onClick={() => patch({ matchColor: null })}
+                >
+                  clear match color
+                </button>
+              )}
+            </div>
+          )}
+          {/* batch 3 — Difference: clean plate capture */}
+          {keyer === 'difference' && (
+            <div className="rounded-lg border border-(--nc-line) bg-(--nc-panel-strong) p-2" data-nc-difference-plate>
+              <p className="mb-1 text-[10px] font-semibold text-foreground/85">Clean plate</p>
+              <p className="mb-1.5 text-[9px] text-muted-foreground/75">
+                Park the playhead where the backdrop is EMPTY (no subject), capture it, then every pixel that
+                changed against it keys out. The plate lives in this session only.
+              </p>
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  data-nc-capture-plate
+                  onClick={capturePlate}
+                  className="flex-1 rounded-lg border border-fuchsia-400/40 bg-fuchsia-500/10 py-1.5 text-[10px] font-semibold text-fuchsia-200 transition-colors hover:bg-fuchsia-500/20"
+                >
+                  Capture clean plate
+                </button>
+                {ck.plateDataUrl && (
+                  <button
+                    type="button"
+                    data-nc-clear-plate
+                    className="text-[9px] text-muted-foreground underline-offset-2 hover:text-foreground hover:underline"
+                    onClick={() => {
+                      const next = { ...ck }
+                      delete next.plateDataUrl
+                      updateClip(clip.id, { chromaKey: next }, 'chroma-plate-clear')
+                    }}
+                  >
+                    clear
+                  </button>
+                )}
+              </div>
+              {ck.plateDataUrl && (
+                <img
+                  src={ck.plateDataUrl}
+                  alt="Captured clean plate"
+                  className="mt-1.5 h-16 w-full rounded-md border border-(--nc-line) object-cover"
+                />
+              )}
+              <SliderRow
+                label="Plate tol."
+                min={0.01}
+                max={1}
+                step={0.01}
+                value={ck.plateTolerance ?? 0.12}
+                onChange={(v) => patch({ plateTolerance: v })}
+                format={fmtPct}
+              />
+            </div>
+          )}
+          {/* batch 3 — matte tools: cleaner + choker, every keyer */}
+          <div className="rounded-lg border border-(--nc-line) bg-(--nc-panel-strong) p-2" data-nc-matte-tools>
+            <p className="mb-1 text-[10px] font-semibold text-foreground/85">Matte tools</p>
+            <SliderRow
+              label="Despeckle"
+              min={0}
+              max={1}
+              step={0.01}
+              value={ck.despeckle ?? 0}
+              onChange={(v) => patch({ despeckle: v })}
+              format={fmtPct}
+            />
+            <SliderRow
+              label="Solidify"
+              min={-1}
+              max={1}
+              step={0.01}
+              value={ck.solidify ?? 0}
+              onChange={(v) => patch({ solidify: v })}
+              format={(v) => (Math.abs(v) < 0.005 ? 'off' : v > 0 ? `harden ${Math.round(v * 100)}%` : `soften ${Math.round(-v * 100)}%`)}
+            />
+            <SliderRow
+              label="Choke / grow"
+              min={-1}
+              max={1}
+              step={0.05}
+              value={ck.choke ?? 0}
+              onChange={(v) => patch({ choke: v })}
+              format={(v) => (Math.abs(v) < 0.005 ? 'off' : v > 0 ? `grow ${v.toFixed(2)}` : `choke ${Math.abs(v).toFixed(2)}`)}
+            />
+          </div>
           {/* Day 79 — Luma Keyer: key out a brightness band (skies, smoke) */}
           {(() => {
             const luma = ck.luma ?? { low: 0.62, high: 0.95 }
@@ -2008,6 +2175,322 @@ function GradeSection({ clip }: { clip: Clip }) {
         onChange={(v) => patch({ vibrance: v })}
         format={fmtNum}
       />
+    </CollapsibleSection>
+  )
+}
+
+/* ================================================================ POST-4 — HSL cross-curves + color warper */
+
+type HslBankId = 'hueHue' | 'hueSat' | 'hueLuma' | 'lumaSat' | 'satSat' | 'satLuma'
+
+const HSL_BANKS: { id: HslBankId; label: string; color: string; yMax: number }[] = [
+  { id: 'hueHue', label: 'HvH', color: '#f472b6', yMax: 0.5 },
+  { id: 'hueSat', label: 'HvS', color: '#c084fc', yMax: 1 },
+  { id: 'hueLuma', label: 'HvL', color: '#facc15', yMax: 1 },
+  { id: 'lumaSat', label: 'LvS', color: '#4ade80', yMax: 1 },
+  { id: 'satSat', label: 'SvS', color: '#38bdf8', yMax: 1 },
+  { id: 'satLuma', label: 'SvL', color: '#fb7185', yMax: 1 },
+]
+
+/**
+ * POST-4 — the six HSL cross-curves (hue-vs-hue … sat-vs-luma). Same
+ * interaction grammar as the RGB curves: click to add, drag to reshape,
+ * double-click to remove. Y is displayed in the bank's ±range with the
+ * midline neutral; banks are sampled to 256-entry tables in the engine.
+ */
+function HslCurveEditor({ clip }: { clip: Clip }) {
+  const updateClip = useEditor((s) => s.updateClip)
+  const [open, setOpen] = useState(false)
+  const [bank, setBank] = useState<HslBankId>('hueHue')
+  const dragRef = useRef<number | null>(null)
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const g = clip.colorGrade ?? DEFAULT_COLOR_GRADE
+  const def = HSL_BANKS.find((b) => b.id === bank)!
+  const yMax = def.yMax
+  const pts = g.hsl?.[bank] ?? []
+  const anyHsl = !!g.hsl && Object.values(g.hsl).some((c) => (c?.length ?? 0) >= 2)
+
+  const setPts = (next: CurvePoint[]) => {
+    const hsl = { ...(g.hsl ?? {}) } as NonNullable<ColorGrade['hsl']>
+    if (next.length === 0) delete hsl[bank]
+    else hsl[bank] = next
+    const hasAny = Object.values(hsl).some((c) => (c?.length ?? 0) >= 1)
+    updateClip(clip.id, { colorGrade: { ...g, hsl: hasAny ? hsl : undefined } }, `hsl-${bank}`)
+  }
+
+  const svgPoint = (e: { clientX: number; clientY: number }): CurvePoint | null => {
+    const svg = svgRef.current
+    if (!svg) return null
+    const r = svg.getBoundingClientRect()
+    return {
+      x: clamp((e.clientX - r.left) / r.width, 0, 1),
+      y: clamp(1 - (e.clientY - r.top) / r.height, 0, 1),
+    }
+  }
+
+  const onDown = (e: React.PointerEvent) => {
+    const p = svgPoint(e)
+    if (!p) return
+    // stored points live in ±yMax space; display maps to 0..1 with 0.5 neutral
+    const disp = pts.map((q) => ({ x: q.x, y: 0.5 + q.y / (2 * yMax) }))
+    const near = disp.findIndex((q) => Math.hypot(q.x - p.x, q.y - p.y) < 0.055)
+    if (near !== -1) {
+      dragRef.current = near
+      ;(e.target as Element).setPointerCapture?.(e.pointerId)
+      return
+    }
+    const stored = { x: p.x, y: clamp((p.y - 0.5) * 2 * yMax, -yMax, yMax) }
+    const next = [...pts, stored].sort((a, b) => a.x - b.x)
+    setPts(next)
+    dragRef.current = next.findIndex((q) => q === stored)
+  }
+
+  const onMove = (e: React.PointerEvent) => {
+    const i = dragRef.current
+    if (i == null) return
+    const p = svgPoint(e)
+    if (!p) return
+    const next = [...pts]
+    const minX = i === 0 ? 0 : next[i - 1].x + 0.01
+    const maxX = i === next.length - 1 ? 1 : next[i + 1].x - 0.01
+    next[i] = { x: clamp(p.x, minX, Math.max(minX, maxX)), y: clamp((p.y - 0.5) * 2 * yMax, -yMax, yMax) }
+    setPts(next)
+  }
+
+  const onUp = () => {
+    dragRef.current = null
+  }
+
+  const onDbl = (e: React.MouseEvent) => {
+    const p = svgPoint(e)
+    if (!p) return
+    const disp = pts.map((q) => ({ x: q.x, y: 0.5 + q.y / (2 * yMax) }))
+    const near = disp.findIndex((q) => Math.hypot(q.x - p.x, q.y - p.y) < 0.055)
+    if (near !== -1) setPts(pts.filter((_, idx) => idx !== near))
+  }
+
+  const path = useMemo(() => {
+    if (pts.length < 2) return 'M0,0.5 L1,0.5' // neutral midline
+    return Array.from({ length: 25 }, (_, i) => {
+      const x = i / 24
+      const y = evalCurveAt(pts, x)
+      const disp = 0.5 + clamp(y, -yMax, yMax) / (2 * yMax)
+      return `${i === 0 ? 'M' : 'L'}${x.toFixed(3)},${(1 - disp).toFixed(3)}`
+    }).join(' ')
+  }, [pts, yMax])
+
+  return (
+    <CollapsibleSection
+      title="HSL Curves"
+      icon={Blend}
+      open={open}
+      onOpenChange={setOpen}
+      onReset={anyHsl ? () => updateClip(clip.id, { colorGrade: { ...g, hsl: undefined } }, true) : undefined}
+      hint="Six cross-curves over hue/luma/saturation — the midline is neutral. Hue vs Hue shifts hues to other hues; the multiplier banks scale sat/luma per band."
+    >
+      <div className="flex gap-1" role="tablist" aria-label="HSL curve bank">
+        {HSL_BANKS.map((b) => {
+          const count = g.hsl?.[b.id]?.length ?? 0
+          return (
+            <button
+              key={b.id}
+              type="button"
+              role="tab"
+              aria-selected={bank === b.id}
+              data-nc-hsl-ch={b.id}
+              onClick={() => setBank(b.id)}
+              className={cn(
+                'flex-1 rounded-md border px-1 py-1 text-[10px] font-semibold transition-colors',
+                bank === b.id ? 'border-white/30 bg-white/10 text-foreground' : 'border-transparent text-muted-foreground hover:bg-white/5',
+              )}
+              style={bank === b.id ? { color: b.color } : undefined}
+            >
+              {b.label}
+              {count >= 2 ? ' ·' : ''}
+            </button>
+          )
+        })}
+      </div>
+      <svg
+        ref={svgRef}
+        viewBox="0 0 1 1"
+        preserveAspectRatio="none"
+        data-nc-hsl-svg={bank}
+        className="h-36 w-full cursor-crosshair touch-none rounded-lg border border-(--nc-line) bg-black/50"
+        onPointerDown={onDown}
+        onPointerMove={onMove}
+        onPointerUp={onUp}
+        onPointerCancel={onUp}
+        onDoubleClick={onDbl}
+        role="application"
+        aria-label={`${def.label} HSL curve editor`}
+      >
+        {[0.25, 0.75].map((v) => (
+          <line key={`v${v}`} x1={v} y1={0} x2={v} y2={1} stroke="rgba(255,255,255,0.08)" strokeWidth={0.005} vectorEffect="non-scaling-stroke" />
+        ))}
+        {/* neutral midline */}
+        <line x1={0} y1={0.5} x2={1} y2={0.5} stroke="rgba(255,255,255,0.25)" strokeDasharray="0.03 0.03" strokeWidth={0.005} vectorEffect="non-scaling-stroke" />
+        <path d={path} fill="none" stroke={def.color} strokeWidth={0.012} vectorEffect="non-scaling-stroke" strokeLinecap="round" />
+        {pts.map((p, i) => (
+          <circle
+            key={i}
+            cx={p.x}
+            cy={1 - (0.5 + p.y / (2 * yMax))}
+            r={0.035}
+            fill={def.color}
+            stroke="rgba(0,0,0,0.7)"
+            strokeWidth={0.008}
+            vectorEffect="non-scaling-stroke"
+            data-nc-hsl-dot={i}
+            className="cursor-grab"
+          />
+        ))}
+      </svg>
+      <div className="flex items-center justify-between text-[10px] text-muted-foreground/75">
+        <span>
+          {pts.length < 2
+            ? 'Tap the graph to place two points'
+            : `${pts.length} points · ${def.label}`}
+        </span>
+        <button
+          type="button"
+          className="rounded px-1.5 py-0.5 hover:bg-white/10 hover:text-foreground disabled:opacity-40"
+          disabled={pts.length === 0}
+          onClick={() => setPts([])}
+        >
+          Reset bank
+        </button>
+      </div>
+    </CollapsibleSection>
+  )
+}
+
+/**
+ * POST-4 — color warper: draggable control points in the hue×sat plane.
+ * Drag a handle to push that part of the color cloud (hue + sat offsets);
+ * the engine interpolates with k-nearest inverse-distance weights.
+ */
+function WarperEditor({ clip }: { clip: Clip }) {
+  const updateClip = useEditor((s) => s.updateClip)
+  const [open, setOpen] = useState(false)
+  const dragRef = useRef<number | null>(null)
+  const svgRef = useRef<SVGSVGElement | null>(null)
+  const g = clip.colorGrade ?? DEFAULT_COLOR_GRADE
+  const warper = g.warper
+  const pts = warper?.points ?? []
+  const amount = warper?.amount ?? 1
+
+  const setPts = (next: typeof pts) => {
+    if (next.length === 0) {
+      updateClip(clip.id, { colorGrade: { ...g, warper: undefined } }, true)
+      return
+    }
+    updateClip(clip.id, { colorGrade: { ...g, warper: { points: next, amount } } }, 'warper-pts')
+  }
+
+  const svgPoint = (e: { clientX: number; clientY: number }) => {
+    const svg = svgRef.current
+    if (!svg) return null
+    const r = svg.getBoundingClientRect()
+    return { x: clamp((e.clientX - r.left) / r.width, 0, 1), y: clamp(1 - (e.clientY - r.top) / r.height, 0, 1) }
+  }
+
+  const onDown = (e: React.PointerEvent) => {
+    const p = svgPoint(e)
+    if (!p) return
+    const near = pts.findIndex((q) => Math.hypot(q.hue + q.dh * 0.5 - p.x, q.sat + q.ds * 0.5 - p.y) < 0.06)
+    if (near !== -1) {
+      dragRef.current = near
+      ;(e.target as Element).setPointerCapture?.(e.pointerId)
+      return
+    }
+    setPts([...pts, { hue: p.x, sat: p.y, dh: 0, ds: 0 }])
+  }
+
+  const onMove = (e: React.PointerEvent) => {
+    const i = dragRef.current
+    if (i == null) return
+    const p = svgPoint(e)
+    if (!p) return
+    const next = [...pts]
+    const q = next[i]
+    next[i] = { ...q, dh: clamp((p.x - q.hue) * 2, -0.5, 0.5), ds: clamp((p.y - q.sat) * 2, -1, 1) }
+    setPts(next)
+  }
+
+  const onDbl = (e: React.MouseEvent) => {
+    const p = svgPoint(e)
+    if (!p) return
+    const near = pts.findIndex((q) => Math.hypot(q.hue + q.dh * 0.5 - p.x, q.sat + q.ds * 0.5 - p.y) < 0.06)
+    if (near !== -1) setPts(pts.filter((_, idx) => idx !== near))
+  }
+
+  return (
+    <CollapsibleSection
+      title="Color Warper"
+      icon={Blend}
+      open={open}
+      onOpenChange={setOpen}
+      onReset={warper ? () => updateClip(clip.id, { colorGrade: { ...g, warper: undefined } }, true) : undefined}
+      hint="Click to drop a control point in the hue×sat plane, drag it to warp that color region (x = hue, y = saturation). Double-click removes a point."
+    >
+      <svg
+        ref={svgRef}
+        viewBox="0 0 1 1"
+        preserveAspectRatio="none"
+        data-nc-warper-svg
+        className="h-36 w-full cursor-crosshair touch-none rounded-lg border border-(--nc-line)"
+        style={{
+          background:
+            'linear-gradient(to top, rgba(0,0,0,0.85), rgba(255,255,255,0.25)), conic-gradient(from 0deg, rgba(255,77,77,0.55), rgba(255,210,77,0.55), rgba(123,255,107,0.55), rgba(77,255,224,0.55), rgba(77,166,255,0.55), rgba(184,77,255,0.55), rgba(255,77,166,0.55), rgba(255,77,77,0.55))',
+        }}
+        onPointerDown={onDown}
+        onPointerMove={onMove}
+        onPointerUp={() => {
+          dragRef.current = null
+        }}
+        onPointerCancel={() => {
+          dragRef.current = null
+        }}
+        onDoubleClick={onDbl}
+        role="application"
+        aria-label="Color warper editor"
+      >
+        {pts.map((p, i) => (
+          <g key={i} data-nc-warper-dot={i}>
+            {/* anchor (source hue/sat) */}
+            <circle cx={p.hue} cy={1 - p.sat} r={0.02} fill="rgba(255,255,255,0.9)" />
+            <line x1={p.hue} y1={1 - p.sat} x2={p.hue + p.dh * 0.5} y2={1 - (p.sat + p.ds * 0.5)} stroke="rgba(255,255,255,0.5)" strokeWidth={0.006} vectorEffect="non-scaling-stroke" />
+            {/* displaced handle */}
+            <circle
+              cx={p.hue + p.dh * 0.5}
+              cy={1 - (p.sat + p.ds * 0.5)}
+              r={0.035}
+              fill="#f59e0b"
+              stroke="rgba(0,0,0,0.7)"
+              strokeWidth={0.008}
+              vectorEffect="non-scaling-stroke"
+              className="cursor-grab"
+            />
+          </g>
+        ))}
+        {pts.length === 0 && (
+          <text x={0.5} y={0.52} textAnchor="middle" fontSize={0.07} fill="rgba(255,255,255,0.6)">
+            tap to add a warp point
+          </text>
+        )}
+      </svg>
+      {warper && (
+        <SliderRow
+          label="Amount"
+          min={0}
+          max={1}
+          step={0.01}
+          value={amount}
+          onChange={(v) => updateClip(clip.id, { colorGrade: { ...g, warper: { points: pts, amount: v } } }, 'warper-amt')}
+          format={fmtNum}
+        />
+      )}
     </CollapsibleSection>
   )
 }
@@ -2201,6 +2684,11 @@ function CurvesSection({ clip }: { clip: Clip }) {
           Reset {channel.toUpperCase()}
         </button>
       </div>
+
+
+      {/* POST-4 - HSL cross-curves + color warper */}
+      <HslCurveEditor clip={clip} />
+      <WarperEditor clip={clip} />
     </CollapsibleSection>
   )
 }
@@ -2231,10 +2719,11 @@ function padFromWheel(v: WheelColor): { x: number; y: number; s: number } {
   return { x: s * Math.cos(theta), y: -s * Math.sin(theta), s }
 }
 
-const WHEEL_DEFS: { id: 'lift' | 'gamma' | 'gain'; label: string; hint: string }[] = [
+const WHEEL_DEFS: { id: 'lift' | 'gamma' | 'gain' | 'offset'; label: string; hint: string }[] = [
   { id: 'lift', label: 'Lift', hint: 'pushes SHADOWS toward the wheel color' },
   { id: 'gamma', label: 'Gamma', hint: 'tints MIDTONES' },
   { id: 'gain', label: 'Gain', hint: 'tints HIGHLIGHTS' },
+  { id: 'offset', label: 'Offset', hint: 'shifts the WHOLE image' },
 ]
 
 /** One draggable color wheel pad (hue ring + strength radius). */
@@ -2243,7 +2732,7 @@ function ColorWheel({
   value,
   onChange,
 }: {
-  which: 'lift' | 'gamma' | 'gain'
+  which: 'lift' | 'gamma' | 'gain' | 'offset'
   value: WheelColor
   onChange: (v: WheelColor) => void
 }) {
@@ -2314,19 +2803,26 @@ function ColorWheel({
   )
 }
 
-/** Day 13 — lift/gamma/gain color wheels with per-wheel reset. */
+/** Day 13 + POST-4 — lift/gamma/gain/offset wheels, log controls, tone+pivot,
+ * HDR palette and the RGB mixer. */
 function WheelsSection({ clip }: { clip: Clip }) {
   const updateClip = useEditor((s) => s.updateClip)
   const [open, setOpen] = useState(false)
   const g = clip.colorGrade ?? DEFAULT_COLOR_GRADE
   const wheelOn = (w?: WheelColor) => !!w && (w.r !== 0 || w.g !== 0 || w.b !== 0)
-  const anyWheels = wheelOn(g.lift) || wheelOn(g.gamma) || wheelOn(g.gain)
-  const setWheel = (which: 'lift' | 'gamma' | 'gain', v: WheelColor) => {
+  const anyWheels = wheelOn(g.lift) || wheelOn(g.gamma) || wheelOn(g.gain) || wheelOn(g.offset)
+  const anyLog = !!g.log && (g.log.low !== 0 || g.log.mid !== 0 || g.log.high !== 0)
+  const anyTone = !!g.tone && g.tone.contrast !== 1
+  const anyHdr = !!g.hdr && (g.hdr.exposure !== 0 || g.hdr.rolloff !== 0)
+  const mixerId = (r: [number, number, number, number]) => r[0] === 1 && r[1] === 0 && r[2] === 0 && r[3] === 0
+  const anyMixer = !!g.mixer && !(mixerId(g.mixer.r) && mixerId(g.mixer.g) && mixerId(g.mixer.b))
+  const setWheel = (which: 'lift' | 'gamma' | 'gain' | 'offset', v: WheelColor) => {
     // always SET the key (even zero) — applyClipPatch merges grades by spread,
     // so a deleted key would keep the old value; normalizeColorGrade strips
     // all-zero wheels from the stored grade
     updateClip(clip.id, { colorGrade: { ...g, [which]: v } }, `wheel-${which}`)
   }
+  const patch = (p: Partial<ColorGrade>, label: string) => updateClip(clip.id, { colorGrade: p }, label)
   return (
     <CollapsibleSection
       title="Color Wheels"
@@ -2334,14 +2830,89 @@ function WheelsSection({ clip }: { clip: Clip }) {
       open={open}
       onOpenChange={setOpen}
       sectionId="wheels"
-      onReset={anyWheels ? () => updateClip(clip.id, { colorGrade: { ...g, lift: undefined, gamma: undefined, gain: undefined } }, true) : undefined}
+      onReset={
+        anyWheels || anyLog || anyTone || anyHdr || anyMixer
+          ? () => updateClip(clip.id, { colorGrade: { ...g, lift: undefined, gamma: undefined, gain: undefined, offset: undefined, log: undefined, tone: undefined, hdr: undefined, mixer: undefined } }, true)
+          : undefined
+      }
       hint="Drag inside a wheel: angle sets the hue push, distance sets the strength. Double-click a wheel to zero it."
     >
-      <div className="grid grid-cols-3 gap-1 pb-3">
+      <div className="grid grid-cols-4 gap-1 pb-3">
         {WHEEL_DEFS.map((w) => (
           <ColorWheel key={w.id} which={w.id} value={g[w.id] ?? { r: 0, g: 0, b: 0 }} onChange={(v) => setWheel(w.id, v)} />
         ))}
       </div>
+
+      {/* POST-4 — log controls */}
+      <details data-nc-sec-block="log" className="rounded-lg border border-(--nc-line) px-2.5 py-2">
+        <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Log controls</summary>
+        <div className="mt-2 space-y-1.5">
+          <SliderRow label="Low" min={-1} max={1} step={0.01} value={g.log?.low ?? 0} onChange={(v) => patch({ log: { low: v, mid: g.log?.mid ?? 0, high: g.log?.high ?? 0 } }, 'log-low')} />
+          <SliderRow label="Mid" min={-1} max={1} step={0.01} value={g.log?.mid ?? 0} onChange={(v) => patch({ log: { low: g.log?.low ?? 0, mid: v, high: g.log?.high ?? 0 } }, 'log-mid')} />
+          <SliderRow label="High" min={-1} max={1} step={0.01} value={g.log?.high ?? 0} onChange={(v) => patch({ log: { low: g.log?.low ?? 0, mid: g.log?.mid ?? 0, high: v } }, 'log-high')} />
+        </div>
+      </details>
+
+      {/* POST-4 — pixel contrast + pivot */}
+      <details data-nc-sec-block="tone" className="rounded-lg border border-(--nc-line) px-2.5 py-2">
+        <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Contrast + pivot</summary>
+        <div className="mt-2 space-y-1.5">
+          <SliderRow label="Contrast" min={0.5} max={1.5} step={0.01} value={g.tone?.contrast ?? 1} onChange={(v) => patch({ tone: { contrast: v, pivot: g.tone?.pivot ?? 0.5 } }, 'tone-contrast')} />
+          <SliderRow label="Pivot" min={0.25} max={0.75} step={0.01} value={g.tone?.pivot ?? 0.5} onChange={(v) => patch({ tone: { contrast: g.tone?.contrast ?? 1, pivot: v } }, 'tone-pivot')} />
+        </div>
+      </details>
+
+      {/* POST-4 — HDR palette */}
+      <details data-nc-sec-block="hdr" className="rounded-lg border border-(--nc-line) px-2.5 py-2">
+        <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">HDR palette</summary>
+        <div className="mt-2 space-y-1.5">
+          <SliderRow label="Exposure" min={-4} max={4} step={0.05} value={g.hdr?.exposure ?? 0} onChange={(v) => patch({ hdr: { exposure: v, rolloff: g.hdr?.rolloff ?? 0 } }, 'hdr-exposure')} format={(v) => `${v.toFixed(2)} st`} />
+          <SliderRow label="Rolloff" min={0} max={1} step={0.01} value={g.hdr?.rolloff ?? 0} onChange={(v) => patch({ hdr: { exposure: g.hdr?.exposure ?? 0, rolloff: v } }, 'hdr-rolloff')} />
+        </div>
+      </details>
+
+      {/* POST-4 — RGB mixer */}
+      <details data-nc-sec-block="mixer" className="rounded-lg border border-(--nc-line) px-2.5 py-2">
+        <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">RGB mixer</summary>
+        <div className="mt-2 space-y-2">
+          {(['r', 'g', 'b'] as const).map((row) => {
+            const r = g.mixer?.[row] ?? [row === 'r' ? 1 : 0, row === 'g' ? 1 : 0, row === 'b' ? 1 : 0, 0]
+            const setR = (i: number, v: number) => {
+              const cur = g.mixer?.[row] ?? [row === 'r' ? 1 : 0, row === 'g' ? 1 : 0, row === 'b' ? 1 : 0, 0]
+              const next = [...cur] as [number, number, number, number]
+              next[i] = v
+              patch({ mixer: { r: row === 'r' ? next : g.mixer?.r ?? [1, 0, 0, 0], g: row === 'g' ? next : g.mixer?.g ?? [0, 1, 0, 0], b: row === 'b' ? next : g.mixer?.b ?? [0, 0, 1, 0] } }, `mixer-${row}-${i}`)
+            }
+            return (
+              <div key={row} className="space-y-1 rounded-md bg-black/20 p-1.5">
+                <div className="flex gap-1 text-[9px] font-semibold uppercase text-muted-foreground/70">
+                  <span className="w-14">Row {row.toUpperCase()}</span>
+                  <span className="flex-1 text-center">×R</span>
+                  <span className="flex-1 text-center">×G</span>
+                  <span className="flex-1 text-center">×B</span>
+                  <span className="w-10 text-right">+off</span>
+                </div>
+                {[0, 1, 2, 3].map((i) => (
+                  <div key={i} className="flex items-center gap-1">
+                    <span className="w-14 text-[10px] text-muted-foreground">{['R in', 'G in', 'B in', 'Offset'][i]}</span>
+                    <input
+                      type="range"
+                      min={i === 3 ? -1 : -2}
+                      max={i === 3 ? 1 : 2}
+                      step={0.05}
+                      value={r[i]}
+                      onChange={(e) => setR(i, Number(e.target.value))}
+                      className="h-1 flex-1 cursor-pointer accent-amber-400"
+                      aria-label={`Mixer ${row.toUpperCase()} row ${['R in', 'G in', 'B in', 'offset'][i]}`}
+                    />
+                    <span className="w-8 text-right font-mono text-[9px] tabular-nums text-foreground/60">{r[i].toFixed(2)}</span>
+                  </div>
+                ))}
+              </div>
+            )
+          })}
+        </div>
+      </details>
     </CollapsibleSection>
   )
 }
@@ -2428,8 +2999,149 @@ function LutSection({ clip }: { clip: Clip }) {
           Active: {isBuiltin ? BUILTIN_LUTS.find((l) => `builtin:${l.id}` === clip.lutId)?.name : importedName}
         </p>
       )}
+
+      {/* POST-4 — output stage: output LUT + broadcast safe */}
+      <details data-nc-sec-block="output" className="rounded-lg border border-(--nc-line) px-2.5 py-2">
+        <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Output stage</summary>
+        <div className="mt-2 space-y-2">
+          <SelectRow
+            label="Out LUT"
+            value={clip.outputLutId ?? 'none'}
+            onChange={(v) => updateClip(clip.id, { outputLutId: v === 'none' ? null : v, outputLutIntensity: 1 }, true)}
+          >
+            <SelectItem value="none" className="text-xs">
+              None
+            </SelectItem>
+            {BUILTIN_LUTS.map((l) => (
+              <SelectItem key={l.id} value={`builtin:${l.id}`} className="text-xs">
+                {l.name}
+              </SelectItem>
+            ))}
+            {luts.map((l) => (
+              <SelectItem key={l.id} value={l.id} className="text-xs">
+                {l.name}
+              </SelectItem>
+            ))}
+          </SelectRow>
+          {clip.outputLutId && (
+            <SliderRow
+              label="Out mix"
+              min={0}
+              max={1}
+              step={0.01}
+              value={clip.outputLutIntensity ?? 1}
+              onChange={(v) => updateClip(clip.id, { outputLutIntensity: v }, `outlut-int-${clip.id}`)}
+              format={fmtPct}
+            />
+          )}
+          <SliderRow
+            label="B-safe"
+            min={0}
+            max={1}
+            step={0.01}
+            value={clip.broadcastSafe ?? 0}
+            onChange={(v) => updateClip(clip.id, { broadcastSafe: v > 0 ? v : 0 }, `bcast-${clip.id}`)}
+            format={(v) => (v <= 0 ? 'off' : v.toFixed(2))}
+          />
+          <p className="text-[10px] leading-snug text-muted-foreground/75">
+            Output LUT applies after the grade chain; broadcast safe clamps luma/chroma to legal ranges (clipped colors desaturate instead of tearing).
+          </p>
+        </div>
+      </details>
+
+      {/* POST-4 — color space transform */}
+      <details data-nc-sec-block="cst" className="rounded-lg border border-(--nc-line) px-2.5 py-2">
+        <summary className="cursor-pointer text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">Color space transform</summary>
+        <div className="mt-2 space-y-2">
+          <SelectRow
+            label="In gamut"
+            value={clip.cst?.inG ?? 'rec709'}
+            onChange={(v) => updateClip(clip.id, { cst: { inG: v, inGa: clip.cst?.inGa ?? 'srgb', outG: clip.cst?.outG ?? 'rec709', outGa: clip.cst?.outGa ?? 'srgb' } }, true)}
+          >
+            {['rec709', 'rec2020', 'p3-dci'].map((g) => (
+              <SelectItem key={g} value={g} className="text-xs">
+                {g}
+              </SelectItem>
+            ))}
+          </SelectRow>
+          <SelectRow
+            label="In gamma"
+            value={clip.cst?.inGa ?? 'srgb'}
+            onChange={(v) => updateClip(clip.id, { cst: { inG: clip.cst?.inG ?? 'rec709', inGa: v, outG: clip.cst?.outG ?? 'rec709', outGa: clip.cst?.outGa ?? 'srgb' } }, true)}
+          >
+            {['srgb', 'gamma22', 'gamma24', 'linear'].map((ga) => (
+              <SelectItem key={ga} value={ga} className="text-xs">
+                {ga}
+              </SelectItem>
+            ))}
+          </SelectRow>
+          <SelectRow
+            label="Out gamut"
+            value={clip.cst?.outG ?? 'rec709'}
+            onChange={(v) => updateClip(clip.id, { cst: { inG: clip.cst?.inG ?? 'rec709', inGa: clip.cst?.inGa ?? 'srgb', outG: v, outGa: clip.cst?.outGa ?? 'srgb' } }, true)}
+          >
+            {['rec709', 'rec2020', 'p3-dci'].map((g) => (
+              <SelectItem key={g} value={g} className="text-xs">
+                {g}
+              </SelectItem>
+            ))}
+          </SelectRow>
+          <SelectRow
+            label="Out gamma"
+            value={clip.cst?.outGa ?? 'srgb'}
+            onChange={(v) => updateClip(clip.id, { cst: { inG: clip.cst?.inG ?? 'rec709', inGa: clip.cst?.inGa ?? 'srgb', outG: clip.cst?.outG ?? 'rec709', outGa: v } }, true)}
+          >
+            {['srgb', 'gamma22', 'gamma24', 'linear'].map((ga) => (
+              <SelectItem key={ga} value={ga} className="text-xs">
+                {ga}
+              </SelectItem>
+            ))}
+          </SelectRow>
+          <p className="text-[10px] leading-snug text-muted-foreground/75">
+            Real 3×3 gamut matrices + gamma curves at the input stage. Identical in/out = passthrough.
+          </p>
+        </div>
+      </details>
+
+      {/* POST-4 — project ACES toggle + 3D LUT creator */}
+      <div className="space-y-2 rounded-lg border border-(--nc-line) px-2.5 py-2">
+        <div className="flex items-center justify-between gap-2">
+          <span className="text-[11px] text-muted-foreground">ACES output (project)</span>
+          <AcesSwitch />
+        </div>
+        <button
+          type="button"
+          data-nc-bake-cube
+          className="w-full rounded-md border border-(--nc-line) px-2 py-1.5 text-[10px] font-semibold text-muted-foreground transition-colors hover:bg-(--nc-panel) hover:text-foreground"
+          onClick={() => {
+            const g = clip.colorGrade
+            if (!g) return
+            try {
+              const cube = bakeGradeToCube(g, 17)
+              const blob = new Blob([cube], { type: 'text/plain' })
+              const a = document.createElement('a')
+              a.href = URL.createObjectURL(blob)
+              a.download = `novacut-grade-${clip.id.slice(-6)}.cube`
+              a.click()
+              URL.revokeObjectURL(a.href)
+              toast('Grade baked to a 17×17×17 .cube — downloaded for use in any NLE')
+            } catch {
+              toast('Could not bake the grade — try again')
+            }
+          }}
+        >
+          Bake grade → .cube (17³)
+        </button>
+      </div>
     </CollapsibleSection>
   )
+}
+
+/** POST-4 — project-wide ACES switch (stored on the project, read by the engine). */
+function AcesSwitch() {
+  const acesMode = useEditor((s) => s.project.acesMode === true)
+  const setAcesMode = useEditor((s) => s.setAcesMode)
+  return <Switch checked={acesMode} onCheckedChange={(on) => setAcesMode(on)} aria-label="ACES workflow toggle" data-nc-aces-switch />
 }
 
 /* ================================================================ scopes */
@@ -2440,9 +3152,19 @@ function LutSection({ clip }: { clip: Clip }) {
  * pixels: filters, grade, LUT and chroma all included) and redraws throttled
  * while the playhead moves.
  */
+type ScopeMode = 'histogram' | 'waveform' | 'vectorscope' | 'parade' | 'cie'
+const SCOPE_MODES: { id: ScopeMode; label: string }[] = [
+  { id: 'histogram', label: 'hist' },
+  { id: 'waveform', label: 'luma' },
+  { id: 'vectorscope', label: 'vector' },
+  { id: 'parade', label: 'parade' },
+  { id: 'cie', label: 'CIE' },
+]
+
 function ScopesSection() {
   const [open, setOpen] = useState(false)
-  const [mode, setMode] = useState<'histogram' | 'waveform'>('histogram')
+  const [mode, setMode] = useState<ScopeMode>('histogram')
+  const [skinLine, setSkinLine] = useState(true)
   const canvasRef = useRef<HTMLCanvasElement | null>(null)
   // UX60 Phase 7 (Days 53–54) — the playhead no longer drives this section's
   // re-render: `pausedPlayhead` is null while playing (no re-renders during
@@ -2509,6 +3231,136 @@ function ScopesSection() {
       ctx.globalAlpha = 1
       return
     }
+    if (mode === 'vectorscope') {
+      // POST-4 — vectorscope: hue×sat cloud with graticule + skin-tone line.
+      // Honest simplification: hue angle maps directly to the rotation (not
+      // BT.601 UV math), disclosed in the caption.
+      const cx = w / 2
+      const cy = h / 2
+      const radius = Math.min(w, h) / 2 - 3
+      ctx.strokeStyle = 'rgba(255,255,255,0.14)'
+      for (const f of [0.25, 0.5, 0.75, 1]) {
+        ctx.beginPath()
+        ctx.ellipse(cx, cy, radius * f, radius * f, 0, 0, Math.PI * 2)
+        ctx.stroke()
+      }
+      ctx.globalCompositeOperation = 'lighter'
+      const n = pixels.length / 4
+      const step = n > 12000 ? 2 : 1
+      for (let p = 0; p < n; p += step) {
+        const i = p * 4
+        if (pixels[i + 3] === 0) continue
+        const rr = pixels[i] / 255
+        const gg = pixels[i + 1] / 255
+        const bb = pixels[i + 2] / 255
+        const hs = rgbToHsl(rr, gg, bb)
+        const hh = hs[0]
+        const ss = hs[1]
+        if (ss < 0.02) continue
+        const ang = hh * Math.PI * 2
+        ctx.globalAlpha = 0.1
+        ctx.fillStyle = `hsl(${hh * 360}, 90%, 60%)`
+        ctx.fillRect(cx + Math.cos(ang) * ss * radius, cy - Math.sin(ang) * ss * radius, 2, 2)
+      }
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = 1
+      if (skinLine) {
+        const skinHue = 0.075
+        const a1 = skinHue * Math.PI * 2
+        const a2 = (skinHue + 0.045) * Math.PI * 2
+        ctx.strokeStyle = 'rgba(244,114,182,0.85)'
+        ctx.lineWidth = 1.5
+        ctx.beginPath()
+        ctx.moveTo(cx + Math.cos(a1) * radius * 0.12, cy - Math.sin(a1) * radius * 0.12)
+        ctx.lineTo(cx + Math.cos(a2) * radius * 0.62, cy - Math.sin(a2) * radius * 0.62)
+        ctx.stroke()
+        ctx.lineWidth = 1
+      }
+      return
+    }
+    if (mode === 'parade') {
+      // POST-4 — RGB parade: three side-by-side per-channel waveforms
+      const cols = 128
+      const rows = 64
+      const panelW = w / 3
+      const cellW = panelW / cols
+      const cellH = h / rows
+      const chans = [
+        { c: 0, color: '#fb7185' },
+        { c: 1, color: '#4ade80' },
+        { c: 2, color: '#38bdf8' },
+      ]
+      const binsAll = [new Float32Array(cols * rows), new Float32Array(cols * rows), new Float32Array(cols * rows)]
+      const n = pixels.length / 4
+      for (let p = 0; p < n; p++) {
+        const i = p * 4
+        if (pixels[i + 3] === 0) continue
+        const xx = Math.min(cols - 1, p % 128)
+        for (let ch = 0; ch < 3; ch++) {
+          const v = pixels[i + ch] / 255
+          const bin = Math.min(rows - 1, Math.floor(v * rows))
+          binsAll[ch][xx * rows + bin]++
+        }
+      }
+      ctx.globalCompositeOperation = 'lighter'
+      for (let panel = 0; panel < 3; panel++) {
+        const bins = binsAll[panel]
+        let max = 1
+        for (const v of bins) if (v > max) max = v
+        ctx.fillStyle = chans[panel].color
+        for (let x = 0; x < cols; x++) {
+          for (let bin = 0; bin < rows; bin++) {
+            const v = bins[x * rows + bin]
+            if (v === 0) continue
+            ctx.globalAlpha = Math.min(1, 0.16 + (v / max) * 0.8)
+            ctx.fillRect(panel * panelW + x * cellW, h - (bin + 1) * cellH, Math.max(1, cellW), Math.max(1, cellH))
+          }
+        }
+      }
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = 1
+      return
+    }
+    if (mode === 'cie') {
+      // POST-4 — CIE 1931 chromaticity plot with the sRGB gamut triangle
+      const lin = (v: number) => (v <= 0.04045 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4))
+      const toXY = (rr: number, gg: number, bb: number): [number, number] => {
+        const R = lin(rr)
+        const G = lin(gg)
+        const B = lin(bb)
+        const X = 0.4124 * R + 0.3576 * G + 0.1805 * B
+        const Y = 0.2126 * R + 0.7152 * G + 0.0722 * B
+        const Z = 0.0193 * R + 0.1192 * G + 0.9505 * B
+        const s = X + Y + Z
+        return s <= 0 ? [0.3127, 0.329] : [X / s, Y / s]
+      }
+      const primaries = [toXY(1, 0, 0), toXY(0, 1, 0), toXY(0, 0, 1)]
+      const mapX = (x: number) => (x / 0.8) * (w - 6) + 3
+      const mapY = (y: number) => h - 3 - (y / 0.9) * (h - 6)
+      ctx.strokeStyle = 'rgba(255,255,255,0.35)'
+      ctx.beginPath()
+      primaries.forEach((pr, idx) => {
+        if (idx === 0) ctx.moveTo(mapX(pr[0]), mapY(pr[1]))
+        else ctx.lineTo(mapX(pr[0]), mapY(pr[1]))
+      })
+      ctx.closePath()
+      ctx.stroke()
+      ctx.globalCompositeOperation = 'lighter'
+      const n = pixels.length / 4
+      const step = n > 12000 ? 2 : 1
+      for (let p = 0; p < n; p += step) {
+        const i = p * 4
+        if (pixels[i + 3] === 0) continue
+        const xy = toXY(pixels[i] / 255, pixels[i + 1] / 255, pixels[i + 2] / 255)
+        if (xy[0] < 0 || xy[0] > 0.8 || xy[1] < 0 || xy[1] > 0.9) continue
+        ctx.globalAlpha = 0.12
+        ctx.fillStyle = `rgb(${pixels[i]}, ${pixels[i + 1]}, ${pixels[i + 2]})`
+        ctx.fillRect(mapX(xy[0]), mapY(xy[1]), 2, 2)
+      }
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.globalAlpha = 1
+      return
+    }
     const hist = computeHistogram(pixels)
     let max = 1
     for (const ch of [hist.r, hist.g, hist.b]) for (const v of ch) if (v > max) max = v
@@ -2532,7 +3384,7 @@ function ScopesSection() {
     }
     ctx.globalCompositeOperation = 'source-over'
     ctx.globalAlpha = 1
-  }, [mode])
+  }, [mode, skinLine])
 
   // redraw when the frame OR the grade changes — throttled with a trailing
   // edge, and deferred one animation frame so the engine's own rAF render
@@ -2569,28 +3421,44 @@ function ScopesSection() {
       hint="Read the tonal balance before grading — spikes at the edges mean crushed blacks or blown highlights."
     >
       <div className="flex gap-1" role="tablist" aria-label="Scope mode">
-        {(['histogram', 'waveform'] as const).map((m) => (
+{SCOPE_MODES.map((m) => (
           <button
-            key={m}
+            key={m.id}
             type="button"
             role="tab"
-            aria-selected={mode === m}
-            data-nc-scope={m}
-            onClick={() => setMode(m)}
+            aria-selected={mode === m.id}
+            data-nc-scope={m.id}
+            onClick={() => setMode(m.id)}
             className={cn(
-              'flex-1 rounded-md border px-1 py-1 text-[10px] font-semibold capitalize transition-colors',
-              mode === m ? 'border-white/30 bg-white/10 text-foreground' : 'border-transparent text-muted-foreground hover:bg-white/5',
+              'flex-1 rounded-md border px-1 py-1 text-[10px] font-semibold transition-colors',
+              mode === m.id ? 'border-white/30 bg-white/10 text-foreground' : 'border-transparent text-muted-foreground hover:bg-white/5',
             )}
           >
-            {m}
+            {m.label}
           </button>
         ))}
       </div>
+      {mode === 'vectorscope' && (
+        <div className="flex items-center justify-between text-[11px] text-muted-foreground">
+          <span>Skin-tone line</span>
+          <Switch checked={skinLine} onCheckedChange={(v) => setSkinLine(v)} aria-label="Vectorscope skin-tone line" data-nc-skin-line />
+        </div>
+      )}
       <canvas
         ref={canvasRef}
         width={256}
-        height={72}
-        aria-label={mode === 'waveform' ? 'Luma waveform of the playhead frame' : 'RGB histogram of the playhead frame'}
+        height={mode === 'vectorscope' || mode === 'cie' ? 144 : 72}
+        aria-label={
+          mode === 'waveform'
+            ? 'Luma waveform of the playhead frame'
+            : mode === 'vectorscope'
+              ? 'Vectorscope of the playhead frame'
+              : mode === 'parade'
+                ? 'RGB parade of the playhead frame'
+                : mode === 'cie'
+                  ? 'CIE chromaticity diagram of the playhead frame'
+                  : 'RGB histogram of the playhead frame'
+        }
         role="img"
         data-nc-scope-canvas={mode}
         className="w-full rounded-lg border border-(--nc-line)"
@@ -2598,7 +3466,13 @@ function ScopesSection() {
       <p className="text-[10px] leading-snug text-muted-foreground/75">
         {mode === 'waveform'
           ? 'Luma waveform — horizontal axis mirrors the frame, vertical is brightness (0 IRE bottom, 100 top).'
-          : 'Red · green · blue histogram of the composite frame — updates with the playhead.'}
+          : mode === 'vectorscope'
+            ? 'Vectorscope — hue rotates around the center, saturation is the radius (simplified mapping). The pink line is the skin-tone indicator.'
+            : mode === 'parade'
+              ? 'RGB parade — red, green and blue waveforms side by side for channel balancing.'
+              : mode === 'cie'
+                ? 'CIE 1931 chromaticity — the gamut of the frame against the sRGB triangle (white outline).'
+                : 'Red · green · blue histogram of the composite frame — updates with the playhead.'}
       </p>
     </CollapsibleSection>
   )
@@ -4032,6 +4906,7 @@ function AdjustmentPanel({ clip }: { clip: Clip }) {
       <GradeSection clip={clip} />
       <CurvesSection clip={clip} />
       <WheelsSection clip={clip} />
+      <SecondarySection clip={clip} />
       <LutSection clip={clip} />
       <ScopesSection />
       <Section title="Duration" icon={Timer}>
@@ -4728,6 +5603,7 @@ function SingleClipEditor({ clip }: { clip: Clip }) {
             <GradeSection clip={clip} />
             <CurvesSection clip={clip} />
             <WheelsSection clip={clip} />
+            <SecondarySection clip={clip} />
             <LutSection clip={clip} />
             <ChromaSection clip={clip} />
             <ScopesSection />

@@ -5,7 +5,9 @@
  * Renders the project timeline onto a <canvas> and drives synced media playback.
  * Pure module: no direct store import — state arrives via a snapshot fn (see bridge hook).
  */
-import type { BridgeFxSpec, Clip, ColorGrade, LutData, MediaAssetRuntime, Project, WipeShape } from './types'
+import type { BlendMode, BridgeFxSpec, Clip, ColorGrade, LutData, MediaAssetRuntime, Project, WipeShape } from './types'
+import { applyCustomBlend, isCustomBlendMode } from './blend-kernels'
+import { trackStep, type TrackerRuntime } from './color-science'
 import type { OverlayDraw, VisionDraw } from '@/lib/effects/types'
 import { getEffect, getOverlayDraw } from '@/lib/effects/registry'
 import { drawOverlayFrame, hash01, hashInt, hashString, overlayShake, overlayZoomPulse, valueNoise } from '@/lib/effects/overlay-render'
@@ -222,6 +224,20 @@ class PreviewEngine {
   /** offscreen canvas used for chroma-key / grade / LUT pixel passes */
   private fxCanvas: HTMLCanvasElement | null = null
   private fxCtx: CanvasRenderingContext2D | null = null
+
+  /* batch 3 — pixel-kernel blend scratches: backdrop snapshot + isolated layer */
+  private blendBackCanvas: HTMLCanvasElement | null = null
+  private blendBackCtx: CanvasRenderingContext2D | null = null
+  private blendLayerCanvas: HTMLCanvasElement | null = null
+  private blendLayerCtx: CanvasRenderingContext2D | null = null
+
+  /* batch 3 — difference-keyer clean plate: decoded image + sampled pixels cache */
+  private plateImages = new Map<string, HTMLImageElement>()
+  private platePixels = new Map<string, Uint8ClampedArray>()
+  private plateCanvas: HTMLCanvasElement | null = null
+  private plateCtx: CanvasRenderingContext2D | null = null
+  /** POST-4 — motion-tracker runtime per clip (windows follow tracked points) */
+  private trackerRt = new Map<string, TrackerRuntime>()
   /** offscreen canvas used to build the vision post-FX source (clip pixels + filters) */
   private visionCanvas: HTMLCanvasElement | null = null
   private visionCtx: CanvasRenderingContext2D | null = null
@@ -1435,12 +1451,34 @@ class PreviewEngine {
     const c = g.curves
     if (!!c && [c.rgb, c.r, c.g, c.b].some((ch) => (ch?.length ?? 0) >= 2)) return true
     const wheelOn = (w?: { r: number; g: number; b: number }) => !!w && (w.r !== 0 || w.g !== 0 || w.b !== 0)
-    return wheelOn(g.lift) || wheelOn(g.gamma) || wheelOn(g.gain)
+    if (wheelOn(g.lift) || wheelOn(g.gamma) || wheelOn(g.gain) || wheelOn(g.offset)) return true
+    // POST-4 — extended primaries + HSL curves + warper
+    if (g.log && (g.log.low !== 0 || g.log.mid !== 0 || g.log.high !== 0)) return true
+    if (g.tone && g.tone.contrast !== 1) return true
+    if (g.hdr && (g.hdr.exposure !== 0 || g.hdr.rolloff !== 0)) return true
+    if (g.mixer && !(g.mixer.r[0] === 1 && g.mixer.r[1] === 0 && g.mixer.r[2] === 0 && g.mixer.r[3] === 0 && g.mixer.g[0] === 0 && g.mixer.g[1] === 1 && g.mixer.g[2] === 0 && g.mixer.g[3] === 0 && g.mixer.b[0] === 0 && g.mixer.b[1] === 0 && g.mixer.b[2] === 1 && g.mixer.b[3] === 0)) return true
+    if (g.hsl && Object.values(g.hsl).some((ch) => (ch?.length ?? 0) >= 2)) return true
+    if (g.warper && g.warper.points.length > 0 && g.warper.amount > 0) return true
+    return false
   }
 
   private needsPixelFx(clip: Clip): boolean {
     // crop routes through the fx canvas too so vision fx receive cropped pixels
-    return !!clip.chromaKey?.enabled || this.hasGrade(clip) || !!clip.lutId || !!clip.crop
+    // batch 3 — the standalone spill suppressor also routes through the fx pass
+    // POST-4 — secondary, match, sizing, broadcast safe, output LUT, CST join too
+    return (
+      !!clip.chromaKey?.enabled ||
+      this.hasGrade(clip) ||
+      !!clip.lutId ||
+      !!clip.crop ||
+      !!clip.spillSuppress?.enabled ||
+      !!clip.colorSecondary?.enabled ||
+      !!clip.colorMatch ||
+      !!clip.sizing ||
+      !!clip.broadcastSafe ||
+      !!clip.outputLutId ||
+      !!clip.cst
+    )
   }
 
   private getLut(clip: Clip, mediaMap: Map<string, MediaAssetRuntime>): LutData | null {
@@ -1493,19 +1531,130 @@ class PreviewEngine {
     }
     const fx = this.fxCtx!
     fx.clearRect(0, 0, fw, fh)
-    if (src) fx.drawImage(source, src.sx, src.sy, src.sw, src.sh, 0, 0, fw, fh)
-    else fx.drawImage(source, 0, 0, fw, fh)
+    // POST-4 — input sizing (pan/tilt/zoom) applied at the draw stage: crop a
+    // zoom/pan window out of the source and scale it back to the full frame
+    const sizing = clip.sizing
+    const zoom = sizing && sizing.zoom > 1.0005 ? sizing.zoom : 1
+    if (src) {
+      if (zoom > 1) {
+        const zsw = src.sw / zoom
+        const zsh = src.sh / zoom
+        const zsx = src.sx + (src.sw - zsw) / 2 + (sizing!.panX * src.sw) / 2 / zoom
+        const zsy = src.sy + (src.sh - zsh) / 2 + (sizing!.panY * src.sh) / 2 / zoom
+        fx.drawImage(source, zsx, zsy, zsw, zsh, 0, 0, fw, fh)
+      } else fx.drawImage(source, src.sx, src.sy, src.sw, src.sh, 0, 0, fw, fh)
+    } else if (zoom > 1) {
+      const natW = (source as HTMLVideoElement).videoWidth ?? (source as HTMLImageElement).naturalWidth ?? fw
+      const natH = (source as HTMLVideoElement).videoHeight ?? (source as HTMLImageElement).naturalHeight ?? fh
+      const zsw = natW / zoom
+      const zsh = natH / zoom
+      const zsx = (natW - zsw) / 2 + (sizing!.panX * natW) / 2 / zoom
+      const zsy = (natH - zsh) / 2 + (sizing!.panY * natH) / 2 / zoom
+      fx.drawImage(source, zsx, zsy, zsw, zsh, 0, 0, fw, fh)
+    } else fx.drawImage(source, 0, 0, fw, fh)
     const img = fx.getImageData(0, 0, fw, fh)
+
+    // POST-4 — motion tracker: one SAD search step per frame (sequential
+    // playback and export both walk forward, so tracking stays deterministic)
+    const secSpec = clip.colorSecondary
+    let trackPos: { x: number; y: number } | null = null
+    if (secSpec?.enabled && secSpec.tracker?.enabled) {
+      const t = this.time
+      let rt = this.trackerRt.get(clip.id)
+      if (!rt || rt.px0 !== secSpec.tracker.seedX || rt.py0 !== secSpec.tracker.seedY) {
+        rt = { x: secSpec.tracker.seedX, y: secSpec.tracker.seedY, px0: secSpec.tracker.seedX, py0: secSpec.tracker.seedY, patch: null, t: -1, patchSize: 8 }
+        this.trackerRt.set(clip.id, rt)
+      }
+      const pos = trackStep(rt, img.data, fw, fh, t)
+      trackPos = pos
+    } else if (this.trackerRt.size > 8) {
+      this.trackerRt.clear()
+    }
+
     const changed = applyPixelEffects(img, {
       chroma: clip.chromaKey?.enabled ? clip.chromaKey : undefined,
+      // batch 3 — difference keyer: sample the captured clean plate at fx size
+      plate:
+        clip.chromaKey?.enabled && clip.chromaKey.keyer === 'difference'
+          ? this.getPlatePixels(clip, fw, fh)
+          : null,
+      // batch 3 — standalone spill suppressor (works with the key off)
+      despill: clip.spillSuppress?.enabled
+        ? { color: clip.spillSuppress.color, amount: clamp(clip.spillSuppress.amount, 0, 1) }
+        : null,
       grade: this.hasGrade(clip) ? clip.colorGrade : undefined,
       lut: this.getLut(clip, mediaMap),
       lutIntensity: clip.lutIntensity ?? 1,
       lut2: adjLut ?? null,
       lut2Intensity: adjLutIntensity,
+      // POST-4 — secondary stack + tracker + match + output stage
+      secondary: secSpec ?? null,
+      trackPos,
+      match: clip.colorMatch ?? null,
+      outLut: this.getOutputLut(clip, mediaMap),
+      outLutIntensity: clip.outputLutIntensity ?? 1,
+      aces: this.snapshotFn?.().project.acesMode === true,
+      broadcast: clip.broadcastSafe && clip.broadcastSafe > 0 ? clip.broadcastSafe : undefined,
+      cst: (clip.cst as { inG: import('./color-science').GamutId; inGa: import('./color-science').GammaId; outG: import('./color-science').GamutId; outGa: import('./color-science').GammaId } | null) ?? null,
+      sizingEdgeSoft: sizing && sizing.edgeSoft > 0 && zoom > 1 ? sizing.edgeSoft : undefined,
     })
     if (changed) fx.putImageData(img, 0, 0)
     return c
+  }
+
+  /** POST-4 — resolve the clip's OUTPUT LUT (builtin or imported), cached. */
+  private getOutputLut(clip: Clip, mediaMap: Map<string, MediaAssetRuntime>): LutData | null {
+    if (!clip.outputLutId) return null
+    if (this.lutCache.has(clip.outputLutId)) return this.lutCache.get(clip.outputLutId) ?? null
+    let lut: LutData | null = null
+    if (clip.outputLutId.startsWith('builtin:')) lut = getBuiltinLutData(clip.outputLutId)
+    else lut = mediaMap.get(clip.outputLutId)?.lutData ?? null
+    this.lutCache.set(clip.outputLutId, lut)
+    return lut
+  }
+
+  /**
+   * Batch 3 — difference-keyer plate: decode the clip's captured plate data
+   * URL (cached), cover-fit it into the fx resolution and return its pixels.
+   * Returns null until the image has decoded (the next frame picks it up).
+   */
+  private getPlatePixels(clip: Clip, fw: number, fh: number): { data: Uint8ClampedArray } | null {
+    const url = clip.chromaKey?.plateDataUrl
+    if (!url) return null
+    const imgKey = clip.id + ':' + url.length + ':' + url.slice(-24)
+    let img = this.plateImages.get(imgKey)
+    if (!img) {
+      img = new Image()
+      img.decoding = 'async'
+      img.src = url
+      this.plateImages.set(imgKey, img)
+    }
+    if (!img.complete || img.naturalWidth <= 0 || img.naturalHeight <= 0) return null
+    const pxKey = imgKey + '@' + fw + 'x' + fh
+    const cached = this.platePixels.get(pxKey)
+    if (cached) return { data: cached }
+    if (!this.plateCanvas) {
+      this.plateCanvas = document.createElement('canvas')
+      this.plateCtx = this.plateCanvas.getContext('2d', { willReadFrequently: true })
+    }
+    if (!this.plateCtx) return null
+    const pc = this.plateCanvas
+    if (pc.width !== fw || pc.height !== fh) {
+      pc.width = fw
+      pc.height = fh
+    }
+    const ctx = this.plateCtx
+    ctx.clearRect(0, 0, fw, fh)
+    // cover-fit, centered — the plate was captured from the composited frame
+    const s = Math.max(fw / img.naturalWidth, fh / img.naturalHeight)
+    const dw = img.naturalWidth * s
+    const dh = img.naturalHeight * s
+    ctx.drawImage(img, (fw - dw) / 2, (fh - dh) / 2, dw, dh)
+    const data = ctx.getImageData(0, 0, fw, fh).data
+    // keep the cache bounded (a handful of plates/sizes per session)
+    if (this.platePixels.size > 12) this.platePixels.clear()
+    this.platePixels.set(pxKey, data)
+    return { data }
   }
 
   /* -------------------------------------------------- vision post-FX */
@@ -1883,7 +2032,90 @@ class PreviewEngine {
   }
 
   /**
-   * Draw one clip at timeline time t.
+   * Batch 3 — pixel-kernel blend scratch (backdrop snapshot / isolated layer).
+   */
+  private ensureBlendScratch(which: 'back' | 'layer', w: number, h: number): CanvasRenderingContext2D | null {
+    let c = which === 'back' ? this.blendBackCanvas : this.blendLayerCanvas
+    if (!c) {
+      c = document.createElement('canvas')
+      if (which === 'back') {
+        this.blendBackCanvas = c
+        this.blendBackCtx = c.getContext('2d', { willReadFrequently: true })
+      } else {
+        this.blendLayerCanvas = c
+        this.blendLayerCtx = c.getContext('2d')
+      }
+    }
+    if (c.width !== w || c.height !== h) {
+      c.width = w
+      c.height = h
+    }
+    return which === 'back' ? this.blendBackCtx : this.blendLayerCtx
+  }
+
+  /**
+   * Draw one clip at timeline time t (public entry).
+   * Batch 3 — pixel-kernel blend modes (dissolve / linear-burn / vivid-light /
+   * …) are NOT canvas composite ops: snapshot the composited backdrop, draw
+   * the clip ALONE into a layer scratch at the same transform, then run the
+   * deterministic kernel (blend-kernels.ts) over both and put the result back.
+   * Overlays still paint after the blend so grain/particles sit on top.
+   */
+  private drawClip(ctx: CanvasRenderingContext2D, clip: Clip, t: number, W: number, H: number, mediaMap: Map<string, MediaAssetRuntime>, project: Project, bridge?: { progress?: number; hold?: boolean; blend?: GlobalCompositeOperation; skipFadeIn?: boolean; scaleXOverride?: number }, adj: Clip[] = []) {
+    if (isCustomBlendMode(clip.blendMode) && !bridge?.blend) {
+      const mode = clip.blendMode as BlendMode
+      const bw = ctx.canvas.width
+      const bh = ctx.canvas.height
+      const back = this.ensureBlendScratch('back', bw, bh)
+      const layer = this.ensureBlendScratch('layer', bw, bh)
+      if (!back || !layer) return
+      // 1) backdrop snapshot (identity transform, full backing store)
+      back.setTransform(1, 0, 0, 1, 0, 0)
+      back.globalAlpha = 1
+      back.globalCompositeOperation = 'source-over'
+      back.filter = 'none'
+      back.clearRect(0, 0, bw, bh)
+      back.drawImage(ctx.canvas, 0, 0)
+      const backdropData = back.getImageData(0, 0, bw, bh)
+      // 2) redirect the whole clip draw into the isolated layer scratch
+      layer.setTransform(ctx.getTransform())
+      layer.globalAlpha = 1
+      layer.globalCompositeOperation = 'source-over'
+      layer.filter = 'none'
+      layer.clearRect(0, 0, bw, bh)
+      const ov = this.drawClipInner(layer, clip, t, W, H, mediaMap, project, bridge, adj)
+      // 3) kernel composite over the snapshot, written back in device pixels
+      const layerData = layer.getImageData(0, 0, bw, bh)
+      const out = applyCustomBlend(backdropData, layerData, mode)
+      ctx.save()
+      ctx.setTransform(1, 0, 0, 1, 0, 0)
+      ctx.globalAlpha = 1
+      ctx.globalCompositeOperation = 'source-over'
+      ctx.filter = 'none'
+      ctx.putImageData(out, 0, 0)
+      ctx.restore()
+      if (ov) this.drawClipOverlay(ctx, clip, W, H, ov.ovDraw, ov.overlayIntensity, ov.tLocal)
+      return
+    }
+    const ov = this.drawClipInner(ctx, clip, t, W, H, mediaMap, project, bridge, adj)
+    if (ov) this.drawClipOverlay(ctx, clip, W, H, ov.ovDraw, ov.overlayIntensity, ov.tLocal)
+  }
+
+  /** Batch 3 — full-frame overlay pass, shared by the plain and blended paths */
+  private drawClipOverlay(ctx: CanvasRenderingContext2D, clip: Clip, W: number, H: number, ovDraw: OverlayDraw, overlayIntensity: number, tLocal: number) {
+    if (!clip.overlay) return
+    if (ovDraw.kind === 'shake' || ovDraw.kind === 'zoomPulse') return
+    try {
+      drawOverlayFrame(ctx, W, H, tLocal, overlayIntensity, ovDraw, clip.id + clip.overlay.effectId)
+    } catch {
+      /* overlays must never break playback */
+    }
+  }
+
+  /**
+   * Draw one clip at timeline time t — the plain content pass (no blend
+   * handling; drawClip wraps this for pixel-kernel blends). Returns the
+   * overlay info when the caller must still run the full-frame overlay pass.
    * `bridge` marks the OUTGOING side of a transition bridge: the clip has
    * already passed its end, so its own fadeOut is skipped (it would clamp to 0)
    * and alpha/gain ramp down with the bridge progress — producing a true
@@ -1892,9 +2124,9 @@ class PreviewEngine {
    * `blend` overrides the composite operation for the content pass (v4
    * additive dissolve: the incoming composites with 'lighter').
    */
-  private drawClip(ctx: CanvasRenderingContext2D, clip: Clip, t: number, W: number, H: number, mediaMap: Map<string, MediaAssetRuntime>, project: Project, bridge?: { progress?: number; hold?: boolean; blend?: GlobalCompositeOperation; skipFadeIn?: boolean; scaleXOverride?: number }, adj: Clip[] = []) {
+  private drawClipInner(ctx: CanvasRenderingContext2D, clip: Clip, t: number, W: number, H: number, mediaMap: Map<string, MediaAssetRuntime>, project: Project, bridge?: { progress?: number; hold?: boolean; blend?: GlobalCompositeOperation; skipFadeIn?: boolean; scaleXOverride?: number }, adj: Clip[] = []): { ovDraw: OverlayDraw; overlayIntensity: number; tLocal: number } | null {
     // adjustment layers draw nothing — they only carry FX for the clips below
-    if (clip.kind === 'adjustment') return
+    if (clip.kind === 'adjustment') return null
     const tLocal = t - clip.start
 
     // ---- adjustment-layer composition (Day 11): the effective filters / grade
@@ -1945,7 +2177,7 @@ class PreviewEngine {
     const fadeOpts = bridge ? (bridge.skipFadeIn ? { skipFadeOut: true, skipFadeIn: true } : { skipFadeOut: true }) : undefined
     const bridgeAlpha = bridge ? (bridge.hold ? 1 : 1 - (bridge.progress ?? 0)) : 1
     const alpha = (kfOpacity ?? clip.transform.opacity) * this.fadeFactor(clip, tLocal, fadeOpts) * bridgeAlpha
-    if (alpha <= 0.002) return
+    if (alpha <= 0.002) return null
 
     // ---- mega-effects overlay pre-pass (shake / zoomPulse alter the transform) ----
     let ovDraw: OverlayDraw | null = null
@@ -2027,8 +2259,10 @@ class PreviewEngine {
     ctx.save()
     ctx.globalAlpha = clamp(alpha, 0, 1)
     ctx.filter = buildFilterString(effFilters)
-    if (clip.blendMode && clip.blendMode !== 'source-over') {
-      ctx.globalCompositeOperation = clip.blendMode
+    // batch 3 — pixel-kernel blends are handled by the drawClip wrapper (they
+    // are not canvas composite ops); bridge.blend still wins over everything
+    if (clip.blendMode && clip.blendMode !== 'source-over' && !isCustomBlendMode(clip.blendMode)) {
+      ctx.globalCompositeOperation = clip.blendMode as GlobalCompositeOperation
     }
     if (bridge?.blend) {
       // v4 bridge composite override (additive dissolve) — wins over the clip's
@@ -2046,7 +2280,7 @@ class PreviewEngine {
         ctx.filter = 'none'
         ctx.globalAlpha = 1
         ctx.globalCompositeOperation = 'source-over'
-        return
+        return null
       }
       this.applyWipeMask(ctx, clip.wipe, clamp(iris, 0, 1), W, H)
     }
@@ -2203,13 +2437,12 @@ class PreviewEngine {
     // ---- full-frame overlay pass (particles/grain/vignette/scanlines/leak/flash) ----
     // Drawn in canvas space after the clip content so overlays like grain and
     // vignette cover the whole frame; transform kinds were applied pre-draw.
+    // Batch 3 — the actual drawing moved to drawClipOverlay (shared with the
+    // pixel-kernel blend path, which must composite the clip BEFORE overlays).
     if (ovDraw && clip.overlay && ovDraw.kind !== 'shake' && ovDraw.kind !== 'zoomPulse') {
-      try {
-        drawOverlayFrame(ctx, W, H, tLocal, overlayIntensity, ovDraw, clip.id + clip.overlay.effectId)
-      } catch {
-        /* overlays must never break playback */
-      }
+      return { ovDraw, overlayIntensity, tLocal }
     }
+    return null
   }
 
   private boundsFromTransform(clip: Clip, W: number, H: number, w: number, h: number, tx?: number, ty?: number, trot?: number): ClipBounds {

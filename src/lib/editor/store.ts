@@ -10,6 +10,7 @@ import { getTaskTemplate, type TaskTemplate } from '../task-templates'
 import { getSmartDefaultCanvas, getSmartDefaultFont, getSmartDefaultPanelTab, loadSmartDefaults, recordCanvas, recordPanelTab } from './smart-defaults'
 import { create } from 'zustand'
 import { toast } from 'sonner'
+import { smpteBarsDataUrl } from './color-science'
 import type {
   CaptionSegment,
   ChromaKey,
@@ -177,6 +178,8 @@ interface EditorStore {
   addClip: (clip: Clip, opts?: { select?: boolean }) => void
   /** `at` (seconds) drops the clip at that timeline time (e.g. the playhead); default appends at the track end */
   addClipFromMediaId: (mediaId: string, at?: number) => void
+  /** POST-4 — generate a real SMPTE bars image into Media and drop it on the timeline at the playhead */
+  insertColorBars: () => void
   addTextClip: (preset?: TextPreset, at?: { x: number; y: number }) => void
   /** Day 68 — rebuild the timeline from a built-in template scaffold (undoable in ONE step) */
   applyTemplate: (t: EditTemplate) => boolean
@@ -322,6 +325,8 @@ interface EditorStore {
   setBusVolume: (busId: string, volume: number, history?: boolean | string) => void
   /** post-v1.1.0 — apply a source-scaling policy to every visual clip at once */
   setSourceScaling: (policy: 'cover' | 'contain' | 'stretch') => void
+  /** POST-4 — project-wide ACES-style output toggle */
+  setAcesMode: (on: boolean) => void
   removeTrack: (id: string) => void
   setTrackVolume: (id: string, volume: number, history?: boolean | string) => void
   /** solo a track — other tracks are silenced during playback (solo again to unsolo) */
@@ -965,6 +970,38 @@ export const useEditor = create<EditorStore>((set, get) => ({
     if (!asset) return
     const clip = createClipFromMedia(s.project, asset, undefined, typeof at === 'number' ? Math.max(0, at) : undefined)
     s.addClip(clip)
+  },
+
+  /** POST-4 — SMPTE color bars: generate the real EG 1-1990 pattern, add it
+   * to Media and drop a 5s image clip at the playhead (calibration/tests). */
+  insertColorBars: () => {
+    const s = get()
+    const dataUrl = smpteBarsDataUrl(s.project.canvasWidth, s.project.canvasHeight)
+    // data URL → blob so the asset flows through the normal persistence path
+    const bin = atob(dataUrl.split(',')[1] ?? '')
+    const bytes = new Uint8Array(bin.length)
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i)
+    const blob = new Blob([bytes], { type: 'image/png' })
+    const asset: MediaAssetRuntime = {
+      id: uid('asset_bars_'),
+      name: 'SMPTE Color Bars',
+      kind: 'image',
+      mimeType: 'image/png',
+      size: blob.size,
+      duration: 0,
+      width: s.project.canvasWidth,
+      height: s.project.canvasHeight,
+      thumbnail: dataUrl,
+      createdAt: Date.now(),
+      objectUrl: URL.createObjectURL(blob),
+      rawBlob: blob,
+    }
+    s.addMediaAsset(asset)
+    const clip = createClipFromMedia(s.project, asset, undefined, round2(s.currentTime))
+    clip.name = 'SMPTE Color Bars'
+    clip.duration = Math.min(5, Math.max(clip.duration, 5))
+    s.addClip(clip)
+    toast('SMPTE color bars generated — 75% pattern with reversal strip + pluge')
   },
 
   addTextClip: (preset, at) => {
@@ -2629,6 +2666,14 @@ export const useEditor = create<EditorStore>((set, get) => ({
         sourceScaling: policy,
         clips: s.project.clips.map((c) => (c.kind === 'video' || c.kind === 'image' ? { ...c, fit: policy } : c)),
       }),
+    }))
+  },
+
+  /** POST-4 — project-wide ACES-style output toggle (one undo step). */
+  setAcesMode: (on) => {
+    get().pushHistory('aces-mode')
+    set((s) => ({
+      project: withUpdatedAt({ ...s.project, acesMode: on }),
     }))
   },
 

@@ -498,6 +498,17 @@ export const BLEND_MODES: { id: BlendMode; label: string }[] = [
   { id: 'color', label: 'Color' },
   { id: 'luminosity', label: 'Luminosity' },
   { id: 'lighter', label: 'Linear Dodge (Add)' },
+  // batch 3 — pixel-kernel blends (composited by blend-kernels.ts)
+  { id: 'linear-burn', label: 'Linear Burn' },
+  { id: 'darker-color', label: 'Darker Color' },
+  { id: 'lighter-color', label: 'Lighter Color' },
+  { id: 'vivid-light', label: 'Vivid Light' },
+  { id: 'linear-light', label: 'Linear Light' },
+  { id: 'pin-light', label: 'Pin Light' },
+  { id: 'hard-mix', label: 'Hard Mix' },
+  { id: 'subtract', label: 'Subtract' },
+  { id: 'divide', label: 'Divide' },
+  { id: 'dissolve', label: 'Dissolve' },
 ]
 
 export const EASING_OPTIONS: { id: EasingType; label: string }[] = [

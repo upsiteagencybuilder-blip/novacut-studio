@@ -1,4 +1,7 @@
 import type { ChromaKey, Clip, ColorGrade, CurvePoint, EasingType, Filters, Keyframe, KeyframeProperty, LutData, Project, RampEase, SpeedRampPoint } from './types'
+import { applyAcesTonemap, applyBroadcastSafe, applyCst, applyHslGrade, applySecondaryGrade, buildHslLuts, magicMask, qualifierWeight, refineMatte, windowMatte } from './color-science'
+import type { ColorMatchData, ColorSecondary } from './types'
+import type { GammaId, GamutId } from './color-science'
 
 export function uid(prefix = ''): string {
   return `${prefix}${Date.now().toString(36)}${Math.random().toString(36).slice(2, 9)}`
@@ -177,6 +180,99 @@ export function normalizeColorGrade(input: unknown): ColorGrade {
       }
       if (wheel.r !== 0 || wheel.g !== 0 || wheel.b !== 0) out[w] = wheel
     }
+  }
+  // POST-4 — offset wheel (same wheel sanitize as lift/gamma/gain)
+  {
+    const raw = src.offset as Record<string, unknown> | undefined
+    if (raw && typeof raw === 'object') {
+      const wheel = {
+        r: clamp(Number.isFinite(Number(raw.r)) ? Number(raw.r) : 0, -1, 1),
+        g: clamp(Number.isFinite(Number(raw.g)) ? Number(raw.g) : 0, -1, 1),
+        b: clamp(Number.isFinite(Number(raw.b)) ? Number(raw.b) : 0, -1, 1),
+      }
+      if (wheel.r !== 0 || wheel.g !== 0 || wheel.b !== 0) out.offset = wheel
+    }
+  }
+  // POST-4 — log controls
+  if (src.log && typeof src.log === 'object') {
+    const l = src.log as Record<string, unknown>
+    const nv = (v: unknown) => clamp(Number.isFinite(Number(v)) ? Number(v) : 0, -1, 1)
+    const log = { low: nv(l.low), mid: nv(l.mid), high: nv(l.high) }
+    if (log.low !== 0 || log.mid !== 0 || log.high !== 0) out.log = log
+  }
+  // POST-4 — tone (contrast around pivot)
+  if (src.tone && typeof src.tone === 'object') {
+    const t = src.tone as Record<string, unknown>
+    const contrast = clamp(Number.isFinite(Number(t.contrast)) ? Number(t.contrast) : 1, 0.5, 1.5)
+    const pivot = clamp(Number.isFinite(Number(t.pivot)) ? Number(t.pivot) : 0.5, 0.25, 0.75)
+    if (contrast !== 1) out.tone = { contrast, pivot }
+  }
+  // POST-4 — HDR palette
+  if (src.hdr && typeof src.hdr === 'object') {
+    const h = src.hdr as Record<string, unknown>
+    const exposure = clamp(Number.isFinite(Number(h.exposure)) ? Number(h.exposure) : 0, -4, 4)
+    const rolloff = clamp(Number.isFinite(Number(h.rolloff)) ? Number(h.rolloff) : 0, 0, 1)
+    if (exposure !== 0 || rolloff !== 0) out.hdr = { exposure, rolloff }
+  }
+  // POST-4 — RGB mixer rows
+  if (src.mixer && typeof src.mixer === 'object') {
+    const m = src.mixer as Record<string, unknown>
+    const row = (v: unknown): [number, number, number, number] => {
+      const a = Array.isArray(v) ? v : []
+      return [
+        clamp(Number.isFinite(Number(a[0])) ? Number(a[0]) : 0, -2, 2),
+        clamp(Number.isFinite(Number(a[1])) ? Number(a[1]) : 0, -2, 2),
+        clamp(Number.isFinite(Number(a[2])) ? Number(a[2]) : 0, -2, 2),
+        clamp(Number.isFinite(Number(a[3])) ? Number(a[3]) : 0, -1, 1),
+      ]
+    }
+    const mixer = { r: row(m.r), g: row(m.g), b: row(m.b) }
+    const identity = (r: [number, number, number, number]) => r[0] === 1 && r[1] === 0 && r[2] === 0 && r[3] === 0
+    const isId = identity(mixer.r) && identity(mixer.g) && identity(mixer.b)
+    if (!isId) out.mixer = mixer
+  }
+  // POST-4 — HSL curve banks (same sanitize as RGB curves)
+  if (src.hsl && typeof src.hsl === 'object') {
+    const banks = src.hsl as Record<string, unknown>
+    const hsl: NonNullable<ColorGrade['hsl']> = {}
+    let any = false
+    for (const b of ['hueHue', 'hueSat', 'hueLuma', 'lumaSat', 'satSat', 'satLuma'] as const) {
+      const arr = Array.isArray(banks[b]) ? (banks[b] as unknown[]) : []
+      const pts: CurvePoint[] = []
+      for (const p of arr) {
+        const o = (typeof p === 'object' && p !== null ? p : {}) as Record<string, unknown>
+        const x = Number(o.x)
+        const y = Number(o.y)
+        if (Number.isFinite(x) && Number.isFinite(y)) {
+          // hue banks: y is a shift/multiplier, not a 0..1 output — clamp to bank range
+          const yMax = b === 'hueHue' ? 0.5 : 1
+          pts.push({ x: clamp(x, 0, 1), y: clamp(y, -yMax, yMax) })
+        }
+      }
+      if (pts.length >= 1) {
+        hsl[b] = pts.sort((a, b) => a.x - b.x)
+        any = true
+      }
+    }
+    if (any) out.hsl = hsl
+  }
+  // POST-4 — color warper
+  if (src.warper && typeof src.warper === 'object') {
+    const w = src.warper as Record<string, unknown>
+    const amount = clamp(Number.isFinite(Number(w.amount)) ? Number(w.amount) : 1, 0, 1)
+    const pts: NonNullable<ColorGrade['warper']>['points'] = []
+    if (Array.isArray(w.points)) {
+      for (const p of w.points) {
+        const o = (typeof p === 'object' && p !== null ? p : {}) as Record<string, unknown>
+        const hue = Number(o.hue)
+        const sat = Number(o.sat)
+        const dh = Number(o.dh)
+        const ds = Number(o.ds)
+        if (Number.isFinite(hue) && Number.isFinite(sat))
+          pts.push({ hue: clamp(hue, 0, 1), sat: clamp(sat, 0, 1), dh: Number.isFinite(dh) ? clamp(dh, -0.5, 0.5) : 0, ds: Number.isFinite(ds) ? clamp(ds, -1, 1) : 0 })
+      }
+    }
+    if (pts.length > 0 && amount > 0) out.warper = { points: pts, amount }
   }
   return out
 }
@@ -377,6 +473,9 @@ function hexToRgb(hex: string): [number, number, number] {
 /**
  * Process one ImageData in-place: chroma key → color grade → LUT.
  * Returns true when any effect was applied.
+ * POST-4 additions: color match → extended primaries (offset/log/tone/hdr/
+ * mixer) → HSL curves + warper → SECONDARY (qualifier ∩ window → grade) →
+ * input LUT → OUTPUT LUT → ACES → broadcast safe.
  */
 export function applyPixelEffects(
   img: ImageData,
@@ -388,6 +487,35 @@ export function applyPixelEffects(
     /** second LUT chained AFTER the first (adjustment-layer stack, Day 11) */
     lut2?: LutData | null
     lut2Intensity?: number
+    /** POST-4 — output-stage LUT (applied after the input chain) */
+    outLut?: LutData | null
+    outLutIntensity?: number
+    /** POST-4 — color match transfer (stats captured at match time) */
+    match?: ColorMatchData | null
+    /** POST-4 — the secondary correction stack */
+    secondary?: ColorSecondary | null
+    /** POST-4 — current tracked point, normalized (engine runtime) */
+    trackPos?: { x: number; y: number } | null
+    /** POST-4 — frame-edge feather for input sizing (zoom/pan applied at draw stage) */
+    sizingEdgeSoft?: number
+    /** POST-4 — project-wide ACES fitted tonemap */
+    aces?: boolean
+    /** POST-4 — per-clip broadcast-safe level (0 = off) */
+    broadcast?: number
+    /** POST-4 — input-side color space transform */
+    cst?: { inG: GamutId; inGa: GammaId; outG: GamutId; outGa: GammaId } | null
+    /**
+     * Batch 3 — difference-keyer clean plate sampled at the SAME dimensions
+     * as `img` (the engine draws the captured plate over the fx canvas first).
+     * Only the rgb channels are read.
+     */
+    plate?: { data: Uint8ClampedArray } | null
+    /**
+     * Batch 3 — standalone spill suppressor: clamp the key channel toward the
+     * other two on ALL pixels, no key required (green/blue cast removal).
+     * Runs BEFORE the chroma key so the keyer sees clean skin tones.
+     */
+    despill?: { color: string; amount: number } | null
   }
 ): boolean {
   const chroma = opts.chroma?.enabled ? opts.chroma : null
@@ -401,17 +529,52 @@ export function applyPixelEffects(
     (!!lift && (lift.r !== 0 || lift.g !== 0 || lift.b !== 0)) ||
     (!!gammaW && (gammaW.r !== 0 || gammaW.g !== 0 || gammaW.b !== 0)) ||
     (!!gainW && (gainW.r !== 0 || gainW.g !== 0 || gainW.b !== 0))
+  // POST-4 — extended primaries + hsl/warper
+  const offset = grade?.offset
+  const hasOffset = !!offset && (offset.r !== 0 || offset.g !== 0 || offset.b !== 0)
+  const log = grade?.log
+  const hasLog = !!log && (log.low !== 0 || log.mid !== 0 || log.high !== 0)
+  const tone = grade?.tone
+  const hasTone = !!tone && tone.contrast !== 1
+  const hdr = grade?.hdr
+  const hasHdr = !!hdr && (hdr.exposure !== 0 || hdr.rolloff !== 0)
+  const mixer = grade?.mixer
+  const hasMixer =
+    !!mixer &&
+    !(mixer.r[0] === 1 && mixer.r[1] === 0 && mixer.r[2] === 0 && mixer.r[3] === 0 && mixer.g[0] === 0 && mixer.g[1] === 1 && mixer.g[2] === 0 && mixer.g[3] === 0 && mixer.b[0] === 0 && mixer.b[1] === 0 && mixer.b[2] === 1 && mixer.b[3] === 0)
+  const warper = grade?.warper && grade.warper.points.length > 0 && grade.warper.amount > 0 ? grade.warper : null
+  const hslLuts = grade ? buildHslLuts(grade.hsl) : null
   const hasGrade =
     !!grade &&
-    (grade.temperature !== 0 || grade.tint !== 0 || grade.shadows !== 0 || grade.highlights !== 0 || grade.vibrance !== 1 || hasCurves || hasWheels)
+    (grade.temperature !== 0 || grade.tint !== 0 || grade.shadows !== 0 || grade.highlights !== 0 || grade.vibrance !== 1 || hasCurves || hasWheels || hasOffset || hasLog || hasTone || hasHdr || hasMixer || !!hslLuts || !!warper)
   const lut = opts.lut && opts.lut.table.length ? opts.lut : null
   const lutMix = lut ? clamp(opts.lutIntensity ?? 1, 0, 1) : 0
   const lut2 = opts.lut2 && opts.lut2.table.length ? opts.lut2 : null
   const lut2Mix = lut2 ? clamp(opts.lut2Intensity ?? 1, 0, 1) : 0
-  if (!chroma && !hasGrade && !lut && !lut2) return false
+  const outLut = opts.outLut && opts.outLut.table.length ? opts.outLut : null
+  const outLutMix = outLut ? clamp(opts.outLutIntensity ?? 1, 0, 1) : 0
+  const matchData = opts.match ?? null
+  const sec = opts.secondary?.enabled ? opts.secondary : null
+  const broadcast = opts.broadcast && opts.broadcast > 0 ? opts.broadcast : 0
+  const edgeSoft = opts.sizingEdgeSoft && opts.sizingEdgeSoft > 0 ? opts.sizingEdgeSoft : 0
+  if (
+    !chroma &&
+    !hasGrade &&
+    !lut &&
+    !lut2 &&
+    !opts.despill &&
+    !matchData &&
+    !sec &&
+    !outLut &&
+    !opts.aces &&
+    !broadcast &&
+    !edgeSoft &&
+    !opts.cst
+  )
+    return false
 
   const d = img.data
-  const keyRgb = chroma ? hexToRgb(chroma.color) : [0, 255, 0]
+  const keyRgb: [number, number, number] = chroma ? hexToRgb(chroma.color) : [0, 255, 0]
   const similarity = chroma ? clamp(chroma.similarity, 0, 1) : 0
   const smoothness = chroma ? clamp(chroma.smoothness, 0.001, 1) : 0
   // thresholds in squared euclidean space (0..441 max distance)
@@ -422,6 +585,34 @@ export function applyPixelEffects(
   const edgeGamma = chroma ? 2 * clamp(chroma.edge ?? 0.5, 0, 1) : 1 // 0.5 → neutral
   // key channel index (the dominant channel of the key color) drives spill
   const keyChan = keyRgb[0] >= keyRgb[1] && keyRgb[0] >= keyRgb[2] ? 0 : keyRgb[1] >= keyRgb[2] ? 1 : 2
+  // ---- batch 3 — keyer engine parameters ----
+  const keyer = chroma?.keyer ?? 'classic'
+  // delta: key color + up to two extra samples form the multi-sample matte
+  const deltaTargets: Array<[number, number, number]> =
+    keyer === 'delta' && chroma
+      ? [keyRgb, ...(chroma.samples ?? []).slice(0, 2).filter(Boolean).map((s) => hexToRgb(s))]
+      : []
+  // linear: axis-aligned metric + optional second "match" target
+  const matchRgb = keyer === 'linear' && chroma?.matchColor ? hexToRgb(chroma.matchColor) : null
+  const matchDist = matchRgb && chroma ? Math.max(1, clamp(chroma.matchTolerance ?? chroma.similarity, 0, 1) * 220) : 0
+  // difference: clean-plate pixels (same dims); keyed where the frame matches
+  const plateData = keyer === 'difference' && chroma ? (opts.plate?.data ?? null) : null
+  const plateTol = chroma ? clamp(chroma.plateTolerance ?? 0.12, 0, 1) * 441 : 0
+  const plateSoft = Math.max(1, smoothness * 160)
+  // ultra light wrap amount (post-pass after keying)
+  const wrap = chroma?.keyer === 'ultra' ? clamp(chroma.lightWrap ?? 0, 0, 1) : 0
+  // ultra autoSpill: fixed 0.85 despill on survivors when the manual slider is idle
+  const effectiveSpill = chroma ? (spill > 0 ? spill : keyer === 'ultra' && chroma.autoSpill ? 0.85 : 0) : 0
+  // standalone despill (no key required)
+  const despill = opts.despill && opts.despill.amount > 0 ? opts.despill : null
+  const despillRgb = despill ? hexToRgb(despill.color) : null
+  const despillChan = despillRgb
+    ? despillRgb[0] >= despillRgb[1] && despillRgb[0] >= despillRgb[2]
+      ? 0
+      : despillRgb[1] >= despillRgb[2]
+        ? 1
+        : 2
+    : 0
   const temp = grade ? grade.temperature : 0
   const tint = grade ? grade.tint : 0
   const shadows = grade ? grade.shadows : 0
@@ -438,12 +629,108 @@ export function applyPixelEffects(
   const rLut = hasCurves ? buildCurveLut(curves!.r) : null
   const gLut = hasCurves ? buildCurveLut(curves!.g) : null
   const bLut = hasCurves ? buildCurveLut(curves!.b) : null
+  const outLutSize = outLut?.size ?? 0
+  const outLutMax = outLutSize - 1
+  const outLutTable = outLut?.table
+  const hslTmp = [0, 0, 0]
+
+  /* ---- POST-4 — input-side color space transform (before everything) ---- */
+  if (opts.cst) applyCst(d, opts.cst.inG, opts.cst.inGa, opts.cst.outG, opts.cst.outGa)
+
+  /* ---- POST-4 — pre-frame passes ---- */
+  // sizing edge feather (alpha ramp at the frame border)
+  if (edgeSoft > 0) {
+    const fw0 = img.width
+    const fh0 = img.height
+    const band = Math.max(1, Math.round(edgeSoft * Math.min(fw0, fh0) * 0.14))
+    for (let y = 0; y < fh0; y++) {
+      for (let x = 0; x < fw0; x++) {
+        const dist = Math.min(x, fw0 - 1 - x, y, fh0 - 1 - y)
+        if (dist >= band) continue
+        const ramp = dist / band
+        const i = (y * fw0 + x) * 4
+        d[i + 3] = Math.round(d[i + 3] * ramp)
+      }
+    }
+  }
+  // color match precomputed ratios (refStd/srcStd, std floor 8)
+  const matchRatio: [number, number, number] | null = matchData
+    ? [Math.max(8, matchData.refStd[0]) / Math.max(8, matchData.srcStd[0]), Math.max(8, matchData.refStd[1]) / Math.max(8, matchData.srcStd[1]), Math.max(8, matchData.refStd[2]) / Math.max(8, matchData.srcStd[2])]
+    : null
+  // secondary matte (qualifier / magic mask ∩ window) — computed from the
+  // SOURCE pixels before grading (qualifiers key the source, like Resolve)
+  let secMatte: Float32Array | null = null
+  if (sec) {
+    const fw0 = img.width
+    const fh0 = img.height
+    const q = sec.qualifier
+    const wantQ = sec.matteSource !== 'magic' && !!q
+    const wantM = sec.matteSource !== 'qualifier'
+    let m: Float32Array
+    if (wantM) {
+      const seed = sec.magicSeed ?? { x: 0.5, y: 0.5 }
+      m = magicMask(d, fw0, fh0, seed.x, seed.y, clamp(sec.magicTolerance ?? 0.5, 0, 1))
+      if (wantQ && q) {
+        for (let p = 0, i = 0; p < m.length; p++, i += 4) {
+          if (d[i + 3] === 0) continue
+          m[p] = Math.max(m[p], qualifierWeight(q, d[i], d[i + 1], d[i + 2]))
+        }
+      }
+    } else if (wantQ && q) {
+      m = new Float32Array(fw0 * fh0)
+      for (let p = 0, i = 0; p < m.length; p++, i += 4) {
+        if (d[i + 3] === 0) continue
+        m[p] = qualifierWeight(q, d[i], d[i + 1], d[i + 2])
+      }
+    } else {
+      m = new Float32Array(fw0 * fh0).fill(1)
+    }
+    if (sec.windowOn && sec.window) {
+      const w = sec.window
+      const tp = opts.trackPos
+      const follow = !!sec.followTrack && !!tp
+      const wx = follow ? tp!.x : w.x
+      const wy = follow ? tp!.y : w.y
+      const wm = windowMatte(w, fw0, fh0, wx, wy)
+      for (let p = 0; p < m.length; p++) m[p] = Math.min(m[p], wm[p])
+    }
+    const dn = clamp(sec.matteDenoise ?? 0, 0, 1)
+    const bl = clamp(sec.matteBlur ?? 0, 0, 1)
+    const ms = clamp(sec.matteSoft ?? 1, 0.4, 2.5)
+    if (dn > 0 || bl > 0 || ms !== 1) refineMatte(m, fw0, fh0, dn, bl, ms)
+    secMatte = m
+  }
 
   for (let i = 0; i < d.length; i += 4) {
     if (d[i + 3] === 0) continue
     let r = d[i]
     let g = d[i + 1]
     let b = d[i + 2]
+
+    if (matchData && matchRatio) {
+      // POST-4 — color match: statistical transfer toward the reference frame
+      const t = matchData.strength
+      const rM = matchData.refMean[0] + (r - matchData.srcMean[0]) * matchRatio[0]
+      const gM = matchData.refMean[1] + (g - matchData.srcMean[1]) * matchRatio[1]
+      const bM = matchData.refMean[2] + (b - matchData.srcMean[2]) * matchRatio[2]
+      r = clamp(r + (rM - r) * t, 0, 255)
+      g = clamp(g + (gM - g) * t, 0, 255)
+      b = clamp(b + (bM - b) * t, 0, 255)
+    }
+
+    if (despill && despillRgb) {
+      // batch 3 — standalone spill suppressor: pull the key channel toward
+      // the other two wherever it exceeds them (green/blue cast removal)
+      const kv = despillChan === 0 ? r : despillChan === 1 ? g : b
+      const others = despillChan === 0 ? Math.max(g, b) : despillChan === 1 ? Math.max(r, b) : Math.max(r, g)
+      const excess = kv - others
+      if (excess > 0) {
+        const pulled = kv - excess * despill.amount
+        if (despillChan === 0) r = pulled
+        else if (despillChan === 1) g = pulled
+        else b = pulled
+      }
+    }
 
     if (chroma && chroma.luma) {
       // Day 79 — Luma Keyer: key out a brightness band (soft edges)
@@ -465,27 +752,99 @@ export function applyPixelEffects(
       }
     }
     if (chroma) {
-      const dr = r - keyRgb[0]
-      const dg = g - keyRgb[1]
-      const db = b - keyRgb[2]
-      const dist = Math.sqrt(dr * dr + dg * dg + db * db)
-      if (dist <= simDist) {
-        d[i + 3] = 0
-        continue
-      } else if (dist < simDist + smoothDist) {
-        let a = d[i + 3] * ((dist - simDist) / smoothDist)
-        // Day 17 — edge shaping: gamma on the partial-key ramp (soften/harden)
-        if (edgeGamma !== 1) a = 255 * Math.pow(a / 255, edgeGamma)
-        d[i + 3] = Math.round(a)
+      if (plateData) {
+        // batch 3 — difference keyer: pixels the clean plate explains are
+        // keyed out; pixels that changed against it survive
+        const dist = Math.sqrt(
+          (r - plateData[i]) * (r - plateData[i]) +
+            (g - plateData[i + 1]) * (g - plateData[i + 1]) +
+            (b - plateData[i + 2]) * (b - plateData[i + 2])
+        )
+        if (dist <= plateTol) {
+          d[i + 3] = 0
+          continue
+        } else if (dist < plateTol + plateSoft) {
+          let a = d[i + 3] * ((dist - plateTol) / plateSoft)
+          if (edgeGamma !== 1) a = 255 * Math.pow(a / 255, edgeGamma)
+          d[i + 3] = Math.round(a)
+        }
+      } else if (keyer === 'linear') {
+        // batch 3 — linear color keyer: axis-aligned (per-channel) distance;
+        // the nearer of key color + optional match target decides the alpha
+        const dMain = Math.max(Math.abs(r - keyRgb[0]), Math.abs(g - keyRgb[1]), Math.abs(b - keyRgb[2]))
+        let alphaT = 1
+        let inside = false
+        if (dMain <= simDist + smoothDist) {
+          alphaT = Math.min(alphaT, dMain <= simDist ? 0 : (dMain - simDist) / smoothDist)
+          inside = true
+        }
+        if (matchRgb) {
+          const dMatch = Math.max(Math.abs(r - matchRgb[0]), Math.abs(g - matchRgb[1]), Math.abs(b - matchRgb[2]))
+          if (dMatch <= matchDist + smoothDist) {
+            alphaT = Math.min(alphaT, dMatch <= matchDist ? 0 : (dMatch - matchDist) / smoothDist)
+            inside = true
+          }
+        }
+        if (inside && alphaT <= 0) {
+          d[i + 3] = 0
+          continue
+        }
+        if (inside) {
+          let a = d[i + 3] * alphaT
+          if (edgeGamma !== 1) a = 255 * Math.pow(a / 255, edgeGamma)
+          d[i + 3] = Math.round(a)
+        }
+      } else if (keyer === 'delta') {
+        // batch 3 — delta keyer: the closest of key color + extra samples
+        // decides the matte (uneven screens, multi-colored backdrops)
+        let alphaT = 1
+        let inside = false
+        for (let s = 0; s < deltaTargets.length; s++) {
+          const tgt = deltaTargets[s]
+          const dist = Math.sqrt(
+            (r - tgt[0]) * (r - tgt[0]) + (g - tgt[1]) * (g - tgt[1]) + (b - tgt[2]) * (b - tgt[2])
+          )
+          if (dist <= simDist + smoothDist) {
+            alphaT = Math.min(alphaT, dist <= simDist ? 0 : (dist - simDist) / smoothDist)
+            inside = true
+            if (alphaT <= 0) break
+          }
+        }
+        if (inside && alphaT <= 0) {
+          d[i + 3] = 0
+          continue
+        }
+        if (inside) {
+          let a = d[i + 3] * alphaT
+          if (edgeGamma !== 1) a = 255 * Math.pow(a / 255, edgeGamma)
+          d[i + 3] = Math.round(a)
+        }
+      } else {
+        // classic + ultra: the original euclidean color-distance key
+        const dr = r - keyRgb[0]
+        const dg = g - keyRgb[1]
+        const db = b - keyRgb[2]
+        const dist = Math.sqrt(dr * dr + dg * dg + db * db)
+        if (dist <= simDist) {
+          d[i + 3] = 0
+          continue
+        } else if (dist < simDist + smoothDist) {
+          let a = d[i + 3] * ((dist - simDist) / smoothDist)
+          // Day 17 — edge shaping: gamma on the partial-key ramp (soften/harden)
+          if (edgeGamma !== 1) a = 255 * Math.pow(a / 255, edgeGamma)
+          d[i + 3] = Math.round(a)
+        }
       }
       // Day 17 — spill suppression: clamp the key channel toward the other
-      // two wherever the pixel survived the key (hair/edge fringes)
-      if (spill > 0 && d[i + 3] > 0) {
+      // two wherever the pixel survived the key (hair/edge fringes).
+      // batch 3 — ultra autoSpill feeds a fixed 0.85 despill when the
+      // manual slider is idle.
+      if (effectiveSpill > 0 && d[i + 3] > 0) {
         const px = [r, g, b]
         const kv = px[keyChan]
         const others = keyChan === 0 ? Math.max(px[1], px[2]) : keyChan === 1 ? Math.max(px[0], px[2]) : Math.max(px[0], px[1])
         const excess = kv - others
-        if (excess > 0) px[keyChan] = kv - excess * spill
+        if (excess > 0) px[keyChan] = kv - excess * effectiveSpill
         r = px[0]
         g = px[1]
         b = px[2]
@@ -550,6 +909,56 @@ export function applyPixelEffects(
         g = clamp(avg + (g - avg) * (1 + amt), 0, 255)
         b = clamp(avg + (b - avg) * (1 + amt), 0, 255)
       }
+      // POST-4 — offset wheel: whole-image additive push
+      if (hasOffset && offset) {
+        r = clamp(r + offset.r * 40, 0, 255)
+        g = clamp(g + offset.g * 40, 0, 255)
+        b = clamp(b + offset.b * 40, 0, 255)
+      }
+      // POST-4 — log controls: log-mapped low/mid/high (camera originals)
+      if (hasLog && log) {
+        const l2 = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255
+        const wl = Math.pow(1 - l2, 2.4)
+        const wm = 4 * l2 * (1 - l2)
+        const wh = Math.pow(l2, 2.4)
+        const delta = (log.low * 40 * wl + log.mid * 38 * wm + log.high * 42 * wh)
+        r = clamp(r + delta, 0, 255)
+        g = clamp(g + delta, 0, 255)
+        b = clamp(b + delta, 0, 255)
+      }
+      // POST-4 — pixel contrast around its pivot
+      if (hasTone && tone) {
+        const pv = tone.pivot
+        const c = tone.contrast
+        r = clamp((r / 255 - pv) * c + pv, 0, 1) * 255
+        g = clamp((g / 255 - pv) * c + pv, 0, 1) * 255
+        b = clamp((b / 255 - pv) * c + pv, 0, 1) * 255
+      }
+      // POST-4 — HDR palette: exposure stops + highlight rolloff
+      if (hasHdr && hdr) {
+        if (hdr.exposure !== 0) {
+          const f = Math.pow(2, hdr.exposure)
+          r = clamp(r * f, 0, 255)
+          g = clamp(g * f, 0, 255)
+          b = clamp(b * f, 0, 255)
+        }
+        if (hdr.rolloff > 0) {
+          const knee = 255 - hdr.rolloff * 120
+          const reach = knee + (255 - knee) * (1 - hdr.rolloff * 0.8)
+          if (r > knee) r = knee + (r - knee) * ((reach - knee) / (255 - knee))
+          if (g > knee) g = knee + (g - knee) * ((reach - knee) / (255 - knee))
+          if (b > knee) b = knee + (b - knee) * ((reach - knee) / (255 - knee))
+        }
+      }
+      // POST-4 — RGB mixer: out = M·in + offset (offset −1..1 → ±64 levels)
+      if (hasMixer && mixer) {
+        const nr = r / 255
+        const ng = g / 255
+        const nb = b / 255
+        r = clamp((mixer.r[0] * nr + mixer.r[1] * ng + mixer.r[2] * nb + mixer.r[3] * 0.25) * 255, 0, 255)
+        g = clamp((mixer.g[0] * nr + mixer.g[1] * ng + mixer.g[2] * nb + mixer.g[3] * 0.25) * 255, 0, 255)
+        b = clamp((mixer.b[0] * nr + mixer.b[1] * ng + mixer.b[2] * nb + mixer.b[3] * 0.25) * 255, 0, 255)
+      }
     }
 
     if (hasCurves) {
@@ -590,7 +999,185 @@ export function applyPixelEffects(
     d[i + 1] = g
     d[i + 2] = b
   }
+
+  // ---- batch 3 — matte post-passes on the keyed alpha (cleaner + choker) ----
+  if (chroma) {
+    const despeckle = clamp(chroma.despeckle ?? 0, 0, 1)
+    const solidify = clamp(chroma.solidify ?? 0, -1, 1)
+    const choke = clamp(chroma.choke ?? 0, -1, 1)
+    if (despeckle > 0 || solidify !== 0 || choke !== 0) matteCleanup(img, despeckle, solidify, choke)
+    if (wrap > 0) lightWrapPass(img, keyRgb, wrap, img.width, img.height)
+  }
+
+  /* ---- POST-4 — post-loop passes (timeline order) ---- */
+  // 1) HSL cross-curves + color warper (one hsl round-trip)
+  if (hslLuts || warper) {
+    applyHslGrade(d, hslLuts ?? { hueShift: null, satMulByHue: null, lumaMulByHue: null, satMulByLuma: null, satMulBySat: null, lumaMulBySat: null }, warper, hslTmp)
+  }
+  // 2) secondary — matte preview or correction inside the matte
+  if (sec && secMatte) {
+    if (sec.showMatte) {
+      for (let p = 0, i = 0; p < secMatte.length; p++, i += 4) {
+        const v = Math.round(secMatte[p] * 255)
+        d[i] = v
+        d[i + 1] = v
+        d[i + 2] = v
+        d[i + 3] = 255
+      }
+    } else {
+      applySecondaryGrade(d, secMatte, sec.grade, clamp(sec.strength, 0, 1))
+    }
+  }
+  // 3) output-stage LUT
+  if (outLut && outLutSize >= 2) {
+    const outMax = outLutMax
+    for (let i = 0; i < d.length; i += 4) {
+      if (d[i + 3] === 0) continue
+      const ri = Math.round((d[i] / 255) * outMax)
+      const gi = Math.round((d[i + 1] / 255) * outMax)
+      const bi = Math.round((d[i + 2] / 255) * outMax)
+      const idx = (bi * outLutSize * outLutSize + gi * outLutSize + ri) * 3
+      d[i] = clamp(d[i] + (outLutTable![idx] * 255 - d[i]) * outLutMix, 0, 255)
+      d[i + 1] = clamp(d[i + 1] + (outLutTable![idx + 1] * 255 - d[i + 1]) * outLutMix, 0, 255)
+      d[i + 2] = clamp(d[i + 2] + (outLutTable![idx + 2] * 255 - d[i + 2]) * outLutMix, 0, 255)
+    }
+  }
+  // 4) project-wide ACES fitted tonemap
+  if (opts.aces) applyAcesTonemap(d)
+  // 5) broadcast-safe limiter
+  if (broadcast > 0) applyBroadcastSafe(d, broadcast)
   return true
+}
+
+/**
+ * Batch 3 — matte cleanup passes (Matte Cleaner + Matte Choker), alpha-only:
+ * 1) despeckle — 3×3 alpha median blended in by strength (kills key speckle),
+ * 2) solidify — alpha gamma (positive hardens mids toward 0, negative softens),
+ * 3) choke — 1–2 iterations of 3×3 min (erode, choke < 0) / max (grow, choke > 0).
+ */
+function matteCleanup(img: ImageData, despeckle: number, solidify: number, choke: number) {
+  const w = img.width
+  const h = img.height
+  const d = img.data
+  if (despeckle > 0) {
+    const a = new Uint8ClampedArray(w * h)
+    for (let p = 0, i = 0; p < a.length; p++, i += 4) a[p] = d[i + 3]
+    for (let y = 0; y < h; y++) {
+      const y0 = Math.max(0, y - 1)
+      const y2 = Math.min(h - 1, y + 1)
+      for (let x = 0; x < w; x++) {
+        const x0 = Math.max(0, x - 1)
+        const x2 = Math.min(w - 1, x + 1)
+        // 9-neighborhood median (insertion-sorted, window is a fixed size)
+        const v = [
+          a[y0 * w + x0], a[y0 * w + x], a[y0 * w + x2],
+          a[y * w + x0], a[y * w + x], a[y * w + x2],
+          a[y2 * w + x0], a[y2 * w + x], a[y2 * w + x2],
+        ]
+        v.sort((m, nn) => m - nn)
+        const med = v[4]
+        const i = (y * w + x) * 4
+        d[i + 3] = Math.round(a[y * w + x] + (med - a[y * w + x]) * despeckle)
+      }
+    }
+  }
+  if (solidify !== 0) {
+    const gamma = 1 + solidify // 0..2
+    for (let i = 3; i < d.length; i += 4) {
+      const a = d[i]
+      if (a === 0 || a === 255) continue
+      d[i] = Math.round(255 * Math.pow(a / 255, gamma))
+    }
+  }
+  const iters = Math.round(Math.abs(choke) * 2)
+  if (iters > 0) {
+    const erode = choke < 0
+    for (let it = 0; it < iters; it++) {
+      const a = new Uint8ClampedArray(w * h)
+      for (let p = 0, i = 0; p < a.length; p++, i += 4) a[p] = d[i + 3]
+      for (let y = 0; y < h; y++) {
+        const y0 = Math.max(0, y - 1)
+        const y2 = Math.min(h - 1, y + 1)
+        for (let x = 0; x < w; x++) {
+          const x0 = Math.max(0, x - 1)
+          const x2 = Math.min(w - 1, x + 1)
+          let extreme = a[y * w + x]
+          const c0 = a[y * w + x0]
+          const c1 = a[y * w + x2]
+          const r0 = a[y0 * w + x]
+          const r1 = a[y2 * w + x]
+          if (erode) {
+            if (c0 < extreme) extreme = c0
+            if (c1 < extreme) extreme = c1
+            if (r0 < extreme) extreme = r0
+            if (r1 < extreme) extreme = r1
+          } else {
+            if (c0 > extreme) extreme = c0
+            if (c1 > extreme) extreme = c1
+            if (r0 > extreme) extreme = r0
+            if (r1 > extreme) extreme = r1
+          }
+          d[(y * w + x) * 4 + 3] = extreme
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Batch 3 — light wrap (Ultra Keyer): screen-colored light bleeds onto the
+ * subject's edges exactly where blurred background surrounds them. The
+ * background-presence map (1 − alpha) is box-blurred with running prefix
+ * sums (O(n) both axes), then the key color is added to surviving pixels
+ * proportionally to the blurred presence × amount — the classic comp trick.
+ */
+function lightWrapPass(img: ImageData, keyRgb: [number, number, number] | number[], amount: number, w: number, h: number) {
+  const d = img.data
+  const n = w * h
+  const bg = new Float32Array(n)
+  for (let p = 0, i = 0; p < n; p++, i += 4) bg[p] = 1 - d[i + 3] / 255
+  const radius = Math.max(3, Math.round(Math.min(w, h) / 120))
+  const tmp = new Float32Array(n)
+  // horizontal box blur via prefix sums (clamped window)
+  for (let y = 0; y < h; y++) {
+    const row = y * w
+    const pref = new Float32Array(w)
+    let acc = 0
+    for (let x = 0; x < w; x++) {
+      acc += bg[row + x]
+      pref[x] = acc
+    }
+    for (let x = 0; x < w; x++) {
+      const lo = Math.max(0, x - radius)
+      const hi = Math.min(w - 1, x + radius)
+      const sum = pref[hi] - (lo > 0 ? pref[lo - 1] : 0)
+      tmp[row + x] = sum / (hi - lo + 1)
+    }
+  }
+  // vertical box blur into bg (reuse) via prefix sums (clamped window)
+  for (let x = 0; x < w; x++) {
+    const pref = new Float32Array(h)
+    let acc = 0
+    for (let y = 0; y < h; y++) {
+      acc += tmp[y * w + x]
+      pref[y] = acc
+    }
+    for (let y = 0; y < h; y++) {
+      const lo = Math.max(0, y - radius)
+      const hi = Math.min(h - 1, y + radius)
+      const sum = pref[hi] - (lo > 0 ? pref[lo - 1] : 0)
+      bg[y * w + x] = sum / (hi - lo + 1)
+    }
+  }
+  for (let p = 0, i = 0; p < n; p++, i += 4) {
+    const a = d[i + 3]
+    if (a === 0) continue
+    const wgt = amount * bg[p] * (a / 255)
+    if (wgt <= 0.002) continue
+    d[i] = Math.min(255, d[i] + keyRgb[0] * wgt)
+    d[i + 1] = Math.min(255, d[i + 1] + keyRgb[1] * wgt)
+    d[i + 2] = Math.min(255, d[i + 2] + keyRgb[2] * wgt)
+  }
 }
 
 /* ---------------- RGB curves (Day 12) ---------------- */
@@ -1133,4 +1720,34 @@ export function normalizeGainFor(
   if (peak <= 0.001) return 1
   const target = 0.891 // −1 dBFS
   return Math.min(4, target / peak)
+}
+
+/* ---------------- POST-4 — 3D LUT creator ---------------- */
+
+/**
+ * Bake the clip's PRIMARY grade stack (grade + curves + wheels + offset/log/
+ * tone/hdr/mixer/hsl/warper — NOT the secondary/window, LUT or output stages)
+ * into a .cube string at the given lattice size. Built by running the same
+ * applyPixelEffects primary path over neutral lattice pixels.
+ */
+export function bakeGradeToCube(grade: ColorGrade, size = 17): string {
+  const lines: string[] = ['TITLE "NovaCut grade bake"', `LUT_3D_SIZE ${size}`, '']
+  const tmp = document.createElement('canvas')
+  tmp.width = 1
+  tmp.height = 1
+  const tctx = tmp.getContext('2d', { willReadFrequently: true })!
+  for (let b = 0; b < size; b++) {
+    for (let g = 0; g < size; g++) {
+      for (let r = 0; r < size; r++) {
+        const img = tctx.createImageData(1, 1)
+        img.data[0] = Math.round((r / (size - 1)) * 255)
+        img.data[1] = Math.round((g / (size - 1)) * 255)
+        img.data[2] = Math.round((b / (size - 1)) * 255)
+        img.data[3] = 255
+        applyPixelEffects(img, { grade })
+        lines.push(`${(img.data[0] / 255).toFixed(6)} ${(img.data[1] / 255).toFixed(6)} ${(img.data[2] / 255).toFixed(6)}`)
+      }
+    }
+  }
+  return lines.join('\n')
 }

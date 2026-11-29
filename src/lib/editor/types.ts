@@ -205,6 +205,34 @@ export interface ChromaKey {
   /** key color hex, default green */
   color: string
   /**
+   * Batch 3 — keyer engine. undefined/'classic' = the original euclidean
+   * color-distance key; 'ultra' adds auto-spill + light wrap; 'delta' keys
+   * the closest of up to three extra samples; 'linear' uses an axis-aligned
+   * (per-channel) distance plus an optional match color; 'difference' keys
+   * pixels that changed against a captured clean plate.
+   */
+  keyer?: 'classic' | 'ultra' | 'delta' | 'linear' | 'difference'
+  /** ultra — 0..1 amount of screen-colored light wrapped onto subject edges */
+  lightWrap?: number
+  /** ultra — automatic spill suppression on the surviving pixels */
+  autoSpill?: boolean
+  /** delta — up to two extra key colors; the closest match wins per pixel */
+  samples?: string[]
+  /** linear — second target color ("match" tolerance in keyers that offer it) */
+  matchColor?: string | null
+  /** linear — 0..1 tolerance of the match color (shares the metric with similarity) */
+  matchTolerance?: number
+  /** difference — captured clean-plate frame as a JPEG data URL (session-scoped) */
+  plateDataUrl?: string | null
+  /** difference — 0..1 distance threshold against the plate */
+  plateTolerance?: number
+  /** matte cleaner — 0..1 alpha despeckle (3×3 median strength) */
+  despeckle?: number
+  /** matte cleaner — -1..1 alpha gamma (positive hardens, negative softens) */
+  solidify?: number
+  /** matte choker — -1..1: negative erodes the matte, positive grows it */
+  choke?: number
+  /**
    * Day 79 — Luma Keyer: when present (0..1 range), pixels whose luma falls
    * INSIDE [low, high] are keyed out, independently of the color key. This
    * is how skies and smoke get dropped.
@@ -248,6 +276,35 @@ export interface WheelColor {
   b: number
 }
 
+/** POST-4 — one control point of the color warper (hue×sat space + displacement) */
+export interface WarperPoint {
+  /** source hue 0..1 */
+  hue: number
+  /** source saturation 0..1 */
+  sat: number
+  /** hue displacement −0.5..0.5 */
+  dh: number
+  /** saturation displacement −1..1 */
+  ds: number
+}
+
+/** POST-4 — HSL cross-curves (Resolve-style). Each bank is sampled to a
+ * 256-entry table at apply time; a bank with fewer than 2 points is identity. */
+export interface HslCurves {
+  /** x = source hue 0..1, y = hue shift −0.5..0.5 (out hue = x + y, wrapped) */
+  hueHue?: CurvePoint[]
+  /** x = source hue 0..1, y = saturation multiplier −1..1 (out = 1 + y) */
+  hueSat?: CurvePoint[]
+  /** x = source hue 0..1, y = luma multiplier −1..1 (out = 1 + y) */
+  hueLuma?: CurvePoint[]
+  /** x = source luma 0..1, y = saturation multiplier −1..1 */
+  lumaSat?: CurvePoint[]
+  /** x = source saturation 0..1, y = saturation multiplier −1..1 */
+  satSat?: CurvePoint[]
+  /** x = source saturation 0..1, y = luma multiplier −1..1 */
+  satLuma?: CurvePoint[]
+}
+
 /** Pro color grade (applied per-pixel after CSS filters) */
 export interface ColorGrade {
   /** -1 (cool) .. 1 (warm) */
@@ -268,6 +325,134 @@ export interface ColorGrade {
   gamma?: WheelColor
   /** Day 13 — gain wheel: tint highlights */
   gain?: WheelColor
+  /** POST-4 — offset wheel: whole-image additive push (−1..1 per channel) */
+  offset?: WheelColor
+  /** POST-4 — log-space low/mid/high controls (camera originals), each −1..1 */
+  log?: { low: number; mid: number; high: number }
+  /** POST-4 — pixel-level contrast (0.5..1.5, 1 neutral) around its pivot (0.25..0.75, 0.5 neutral) */
+  tone?: { contrast: number; pivot: number }
+  /** POST-4 — HDR tone palette: exposure stops (−4..4) + highlight rolloff (0..1) */
+  hdr?: { exposure: number; rolloff: number }
+  /** POST-4 — RGB mixer output rows [rIn, gIn, bIn, offset]; channels −2..2, offset −1..1 */
+  mixer?: {
+    r: [number, number, number, number]
+    g: [number, number, number, number]
+    b: [number, number, number, number]
+  }
+  /** POST-4 — HSL cross-curves (hue-vs-hue, hue-vs-sat, …) */
+  hsl?: HslCurves
+  /** POST-4 — color warper: hue×sat control-point mesh with displacements */
+  warper?: { points: WarperPoint[]; amount: number }
+}
+
+/* ---------- POST-4 — secondary color correction ---------- */
+
+/** Qualifier matte builder — samples color ranges to isolate a secondary */
+export interface ColorQualifier {
+  mode: 'hsl' | 'rgb' | 'luma' | '3d'
+  /** eyedropper sample (0..255 rgb) — drives hsl + 3d modes */
+  sample?: { r: number; g: number; b: number } | null
+  /** HSL mode: circular hue half-width around the sample hue, 0..0.5 */
+  hueWidth: number
+  /** HSL mode saturation band 0..1 */
+  satLow: number
+  satHigh: number
+  /** HSL/luma mode brightness band 0..1 */
+  lumLow: number
+  lumHigh: number
+  /** 0..1 range-edge softness */
+  soft: number
+  invert: boolean
+  /** RGB mode per-channel thresholds 0..255 */
+  rLo: number
+  rHi: number
+  gLo: number
+  gHi: number
+  bLo: number
+  bHi: number
+  /** 3D mode: euclidean rgb radius around the sample 0..441 */
+  radius: number
+}
+
+/** POST-4 — power window (geometric mask confining the secondary grade) */
+export interface ColorWindow {
+  shape: 'circle' | 'linear' | 'gradient' | 'polygon' | 'curve'
+  /** window center, normalized 0..1 */
+  x: number
+  y: number
+  /** window half-size, normalized 0..1 */
+  w: number
+  h: number
+  /** rotation degrees */
+  rot: number
+  /** 0..1 edge feather */
+  feather: number
+  /** polygon/curve control points, window-local normalized −1..1 */
+  points?: Array<{ x: number; y: number }>
+  /** gradient window ramp positions 0..1 along the window axis */
+  gLow: number
+  gHigh: number
+}
+
+/** The correction applied INSIDE the secondary matte */
+export interface ColorSecondaryGrade {
+  offset: WheelColor
+  /** 0..2, 1 neutral */
+  sat: number
+  /** −1..1 exposure */
+  exposure: number
+  /** 0.5..1.5, 1 neutral */
+  contrast: number
+}
+
+/** POST-4 — the secondary stack: matte (qualifier / magic mask ∩ window) → grade */
+export interface ColorSecondary {
+  enabled: boolean
+  /** master mix 0..1 */
+  strength: number
+  /** which matte drives the correction */
+  matteSource: 'qualifier' | 'magic' | 'both'
+  qualifier?: ColorQualifier | null
+  /** magic-mask flood seed, normalized 0..1; null = frame center */
+  magicSeed?: { x: number; y: number } | null
+  /** magic-mask color affinity 0..1 */
+  magicTolerance?: number
+  window?: ColorWindow | null
+  windowOn?: boolean
+  /** window center follows the tracked point */
+  followTrack?: boolean
+  /** motion tracker — windows follow this point across frames */
+  tracker?: { enabled: boolean; seedX: number; seedY: number } | null
+  grade: ColorSecondaryGrade
+  /** key palette — matte refinement: alpha gamma (0.4..2.5, 1 neutral) */
+  matteSoft?: number
+  /** key palette — 3×3 alpha median despeckle 0..1 */
+  matteDenoise?: number
+  /** key palette — box blur on the matte 0..1 */
+  matteBlur?: number
+  /** preview the matte as grayscale (debug aid) */
+  showMatte?: boolean
+}
+
+/** POST-4 — color match: stats captured from a reference frame at match time */
+export interface ColorMatchData {
+  refMean: [number, number, number]
+  refStd: [number, number, number]
+  srcMean: [number, number, number]
+  srcStd: [number, number, number]
+  /** 0..1 mix */
+  strength: number
+}
+
+/** POST-4 — input sizing (pan/tilt/zoom + edge softness) applied before all grading */
+export interface InputSizing {
+  /** 1..3 */
+  zoom: number
+  /** −1..1 fraction of the frame */
+  panX: number
+  panY: number
+  /** 0..1 frame-edge feather */
+  edgeSoft: number
 }
 
 export type BlendMode =
@@ -288,6 +473,18 @@ export type BlendMode =
   | 'color'
   | 'luminosity'
   | 'lighter'
+  // batch 3 — pixel-kernel blends (not in the canvas/CSS composite spec;
+  // composited by blend-kernels.ts over a backdrop snapshot)
+  | 'dissolve'
+  | 'linear-burn'
+  | 'darker-color'
+  | 'lighter-color'
+  | 'vivid-light'
+  | 'linear-light'
+  | 'pin-light'
+  | 'hard-mix'
+  | 'subtract'
+  | 'divide'
 
 export interface TextStyle {
   content: string
@@ -602,7 +799,27 @@ export interface Clip {
   /** canvas composite operation */
   blendMode?: BlendMode
   chromaKey?: ChromaKey
+  /**
+   * Batch 3 — standalone spill suppressor: clamps the key channel toward the
+   * other two on ALL pixels of the clip, no key required (green-cast removal
+   * on any footage). Runs before the chroma key so the keyer sees clean skin.
+   */
+  spillSuppress?: { enabled: boolean; color: string; amount: number }
   colorGrade?: ColorGrade
+  /** POST-4 — secondary color correction (qualifier ∩ power window → grade stack) */
+  colorSecondary?: ColorSecondary | null
+  /** POST-4 — color match stats captured from a reference frame (frame-wide transfer) */
+  colorMatch?: ColorMatchData | null
+  /** POST-4 — input sizing (pan/tilt/zoom + edge softness) applied before all grading */
+  sizing?: InputSizing | null
+  /** POST-4 — broadcast-safe limiter (0 = off, 0.1..1 strictness) */
+  broadcastSafe?: number
+  /** POST-4 — output-stage LUT (applied AFTER the input LUT chain) */
+  outputLutId?: string | null
+  /** POST-4 — 0..1 mix for the output LUT */
+  outputLutIntensity?: number
+  /** POST-4 — input-side color space transform (gamut + gamma conversion) */
+  cst?: { inG: string; inGa: string; outG: string; outGa: string } | null
   /** media asset id of an applied LUT */
   lutId?: string | null
   /** 0..1 LUT mix */
@@ -710,6 +927,12 @@ export interface Project {
    * stretch. Applied to ALL clips at once by setSourceScaling.
    */
   sourceScaling?: 'cover' | 'contain' | 'stretch'
+  /**
+   * POST-4 — ACES-style color-managed output (project-wide): applies a fitted
+   * ACES tone transform to the composited frame. Honest approximation — the
+   * fitted per-channel tone curve (Stephen Hill's fit), not a full IDT/ODT.
+   */
+  acesMode?: boolean
   /** colored labeled ruler pins — persists with the project (undoable) */
   markers?: TimelineMarker[]
   createdAt: number

@@ -141,6 +141,54 @@ function useToolAction() {
       'open-properties-curves': () => openPropsSection('curves'),
       'open-properties-wheels': () => openPropsSection('wheels'),
       'open-properties-chroma': () => openPropsSection('chroma'),
+      /* ---- POST-4 — color batch deep links ---- */
+      'open-properties-secondary': () => openPropsSection('secondary'),
+      'insert-color-bars': () => {
+        useEditor.getState().insertColorBars()
+      },
+      'match-color-reference': () => {
+        openPropsSection('secondary')
+        toast('Color Match — capture the reference frame, then apply to the selected clip')
+      },
+      'bake-grade-cube': () => {
+        openPropsSection('lut')
+        toast('3D LUT Creator — the bake button lives in the LUT section')
+      },
+      'toggle-aces': () => {
+        const st = useEditor.getState()
+        const next = !(st.project.acesMode === true)
+        st.setAcesMode(next)
+        toast(next ? 'ACES output ON — fitted tone transform on every frame (honest approximation)' : 'ACES output OFF')
+      },
+      /* ---- batch 3 — keyer engines + matte tools ---- */
+      'open-keyer-ultra': () => {
+        openPropsSection('chroma')
+        window.dispatchEvent(new CustomEvent('nc-keyer-select', { detail: 'ultra' }))
+        toast('Ultra Keyer engine selected — enable the key to use it (auto spill + light wrap inside)')
+      },
+      'open-keyer-delta': () => {
+        openPropsSection('chroma')
+        window.dispatchEvent(new CustomEvent('nc-keyer-select', { detail: 'delta' }))
+        toast('Delta Keyer engine selected — add screen samples, the closest match wins per pixel')
+      },
+      'open-keyer-linear': () => {
+        openPropsSection('chroma')
+        window.dispatchEvent(new CustomEvent('nc-keyer-select', { detail: 'linear' }))
+        toast('Linear Color Keyer selected — axis-aligned distance with an optional match color')
+      },
+      'open-keyer-difference': () => {
+        openPropsSection('chroma')
+        window.dispatchEvent(new CustomEvent('nc-keyer-select', { detail: 'difference' }))
+        toast('Difference Keyer selected — park on an empty frame and capture the clean plate')
+      },
+      'open-keyer-spill': () => {
+        openPropsSection('chroma')
+        toast('Spill suppressor lives at the top of Green Screen — it works with the key OFF too')
+      },
+      'open-matte-tools': () => {
+        openPropsSection('chroma')
+        toast('Matte tools — despeckle, solidify and choke/grow sit inside Green Screen')
+      },
       'open-properties-text-style': () => openPropsSection('text'),
       'open-monitor-safe': () => {
         useEditor.getState().setMonitor('safe', true)
