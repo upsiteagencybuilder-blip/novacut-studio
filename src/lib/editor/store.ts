@@ -278,8 +278,34 @@ interface EditorStore {
    * adjacent clips), 'slip' (slide the media window under a fixed clip) and
    * 'slide' (move a clip while its neighbors absorb the shift)
    */
-  toolMode: 'select' | 'razor' | 'ripple' | 'roll' | 'slip' | 'slide'
-  setToolMode: (mode: 'select' | 'razor' | 'ripple' | 'roll' | 'slip' | 'slide') => void
+  toolMode: 'select' | 'razor' | 'ripple' | 'roll' | 'slip' | 'slide' | 'hand' | 'zoom' | 'rate' | 'pen' | 'type' | 'vtype' | 'shape-rect' | 'shape-ellipse' | 'shape-poly' | 'draw'
+  setToolMode: (mode: 'select' | 'razor' | 'ripple' | 'roll' | 'slip' | 'slide' | 'hand' | 'zoom' | 'rate' | 'pen' | 'type' | 'vtype' | 'shape-rect' | 'shape-ellipse' | 'shape-poly' | 'draw') => void
+  /** POST-5 — the media asset feeding Insert / Overlay / 3-point / 4-point edits */
+  sourceMediaId: string | null
+  setSourceMediaId: (id: string | null) => void
+  /** POST-5 — source patching: tracks receiving Insert / Overlay writes (V + A) */
+  patchV: string | null
+  patchA: string | null
+  setPatch: (side: 'video' | 'audio', trackId: string | null) => void
+  /** POST-5 — linked selection: a clip selects/moves with its linked partner */
+  linkedSelection: boolean
+  setLinkedSelection: (on: boolean) => void
+  /** POST-5 — track select forward/backward from the playhead (focused track) */
+  selectTrackForward: () => void
+  selectTrackBackward: () => void
+  /** POST-5 — three-point family: insert / overlay / fit-fill / 3pt / 4pt edits */
+  resolvePatchTrack: (kind: 'video' | 'audio' | 'overlay') => string | null
+  insertSourceAtPlayhead: () => boolean
+  overlaySourceAtPlayhead: () => boolean
+  fitToFillInOut: () => boolean
+  threePointEdit: () => boolean
+  fourPointEdit: () => boolean
+  /** POST-5 — relink A/V: exactly one video + one audio selected become one linked unit */
+  linkSelectedAv: () => boolean
+  /** POST-5 — duration tool: set exact duration, video/audio auto-retime (speed compensation) */
+  setClipDurationExact: (id: string, seconds: number) => boolean
+  /** POST-5 — global FX mute: bypass every pixel effect at once */
+  toggleGlobalFxMute: () => void
   /** JKL shuttle rate: 0 = stopped, ±1 / ±2 / ±4 (negative = reverse playback) */
   jklRate: number
   /** J / K / L shuttle transport (pro NLE standard) */
@@ -623,6 +649,10 @@ export const useEditor = create<EditorStore>((set, get) => ({
   beatBpm: null,
   showBeatMarkers: true,
   toolMode: 'select',
+  sourceMediaId: null,
+  patchV: null,
+  patchA: null,
+  linkedSelection: true,
   jklRate: 0,
   inPoint: null,
   outPoint: null,
@@ -1367,14 +1397,25 @@ export const useEditor = create<EditorStore>((set, get) => ({
     else if (typeof history === 'string') get().pushHistory(history)
     // UX60 Phase 2 — silence hints live in SOURCE time and are mapped live by
     // consumers, so they stay truthful through moves AND trims (no invalidation)
-    set((s) => ({
-      project: withUpdatedAt({
-        ...s.project,
-        clips: s.project.clips.map((c) =>
-          c.id === id ? { ...c, start: Math.max(0, round2(start)), trackId: trackId ?? c.trackId } : c
-        ),
-      }),
-    }))
+    set((s) => {
+      const target = s.project.clips.find((c) => c.id === id)
+      const newStart = Math.max(0, round2(start))
+      let clips = s.project.clips.map((c) =>
+        c.id === id ? { ...c, start: newStart, trackId: trackId ?? c.trackId } : c,
+      )
+      // POST-5 — linked selection ON: the linked partner rides the same delta
+      // (own track preserved — audio stays on its lane, video on its lane)
+      if (s.linkedSelection && target?.linkId) {
+        const delta = newStart - target.start
+        const partner = s.project.clips.find((c) => c.linkId === target.linkId && c.id !== id)
+        if (partner && delta !== 0) {
+          clips = clips.map((c) =>
+            c.id === partner.id ? { ...c, start: Math.max(0, round2(partner.start + delta)) } : c,
+          )
+        }
+      }
+      return { project: withUpdatedAt({ ...s.project, clips }) }
+    })
   },
 
   trimClip: (id, opts, history) => {
@@ -2186,11 +2227,22 @@ export const useEditor = create<EditorStore>((set, get) => ({
     }
     set((s) => {
       if (additive) {
-        return {
-          selectedClipIds: s.selectedClipIds.includes(id)
-            ? s.selectedClipIds.filter((c) => c !== id)
-            : [...s.selectedClipIds, id],
+        const base = s.selectedClipIds.includes(id)
+          ? s.selectedClipIds.filter((c) => c !== id)
+          : [...s.selectedClipIds, id]
+        // POST-5 — linked selection: an additive pick brings the linked partner
+        if (s.linkedSelection && s.selectedClipIds.includes(id) === false) {
+          const clip = s.project.clips.find((c) => c.id === id)
+          const partner = clip?.linkId ? s.project.clips.find((c) => c.linkId === clip.linkId && c.id !== id) : undefined
+          if (partner && !base.includes(partner.id)) base.push(partner.id)
         }
+        return { selectedClipIds: base }
+      }
+      // POST-5 — linked selection: selecting one selects its linked partner too
+      if (s.linkedSelection) {
+        const clip = s.project.clips.find((c) => c.id === id)
+        const partner = clip?.linkId ? s.project.clips.find((c) => c.linkId === clip.linkId && c.id !== id) : undefined
+        return { selectedClipIds: partner ? [id, partner.id] : [id] }
       }
       return { selectedClipIds: [id] }
     })
@@ -2415,6 +2467,335 @@ export const useEditor = create<EditorStore>((set, get) => ({
   /* ================= pro tools ================= */
 
   setToolMode: (mode) => set({ toolMode: mode }),
+
+  /* ================= POST-5 — Timeline batch ================= */
+
+  setSourceMediaId: (id) => set({ sourceMediaId: id }),
+
+  setPatch: (side, trackId) => set(side === 'video' ? { patchV: trackId } : { patchA: trackId }),
+
+  setLinkedSelection: (on) => set({ linkedSelection: on }),
+
+  /**
+   * Track Select Forward (POST-5): select every clip on the focused track
+   * (the first selected clip's track, else the topmost non-empty track)
+   * starting at/after the playhead. Industry: Avid/Premiere track-select.
+   */
+  selectTrackForward: () => {
+    const s = get()
+    const focus = s.project.clips.find((c) => s.selectedClipIds.includes(c.id))
+    const trackId = focus?.trackId ?? s.project.clips.find((c) => c.kind !== 'audio')?.trackId
+    if (!trackId) {
+      toast('Nothing on the timeline to select')
+      return
+    }
+    const picked = s.project.clips
+      .filter((c) => c.trackId === trackId && c.start + c.duration > s.currentTime + 1e-6)
+      .map((c) => c.id)
+    if (picked.length) {
+      s.setSelection(picked)
+      toast(`${picked.length} clip${picked.length > 1 ? 's' : ''} selected forward`, { duration: 1200 })
+    } else toast('No clips at or after the playhead on that track', { duration: 1400 })
+  },
+
+  /** Track Select Backward (POST-5): mirror — every clip ending at/before playhead+focus */
+  selectTrackBackward: () => {
+    const s = get()
+    const focus = s.project.clips.find((c) => s.selectedClipIds.includes(c.id))
+    const trackId = focus?.trackId ?? s.project.clips.find((c) => c.kind !== 'audio')?.trackId
+    if (!trackId) {
+      toast('Nothing on the timeline to select')
+      return
+    }
+    // backward selection keeps the clip the playhead sits inside (its head is
+    // before the playhead) — matching Avid behavior of "from playhead leftward"
+    const picked = s.project.clips
+      .filter((c) => c.trackId === trackId && c.start < s.currentTime - 1e-6)
+      .map((c) => c.id)
+    if (picked.length) {
+      s.setSelection(picked)
+      toast(`${picked.length} clip${picked.length > 1 ? 's' : ''} selected backward`, { duration: 1200 })
+    } else toast('No clips before the playhead on that track', { duration: 1400 })
+  },
+
+  /** resolve the track an edit writes into (patch target ?? sensible default) */
+  resolvePatchTrack: (kind: 'video' | 'audio' | 'overlay'): string | null => {
+    const s = get()
+    if (kind !== 'audio') {
+      const v = s.patchV ? s.project.tracks.find((t) => t.id === s.patchV && !t.locked) : null
+      if (v) return v.id
+      return s.project.tracks.find((t) => !t.locked && t.kind === 'video')?.id ?? s.project.tracks.find((t) => !t.locked && t.kind === 'overlay')?.id ?? null
+    }
+    const a = s.patchA ? s.project.tracks.find((t) => t.id === s.patchA && !t.locked) : null
+    if (a) return a.id
+    return s.project.tracks.find((t) => !t.locked && t.kind === 'audio')?.id ?? null
+  },
+
+  /**
+   * INSERT edit (POST-5): splice the source media into the patched track at
+   * the playhead — every clip from the edit point rightward on that track is
+   * pushed later by the insert's duration (classic ripple insert).
+   */
+  insertSourceAtPlayhead: () => {
+    const s = get()
+    if (!s.sourceMediaId) {
+      toast('Set a source first — hover a media card and click "Set source"')
+      return false
+    }
+    const asset = s.media.find((m) => m.id === s.sourceMediaId)
+    if (!asset) return false
+    const isAudio = asset.kind === 'audio'
+    const trackId = s.resolvePatchTrack(isAudio ? 'audio' : 'video')
+    if (!trackId) {
+      toast('No unlocked track to write into')
+      return false
+    }
+    const clip = createClipFromMedia(s.project, asset, trackId, round2(s.currentTime))
+    s.pushHistory()
+    const shift = clip.duration
+    set((st) => ({
+      project: withUpdatedAt({
+        ...st.project,
+        clips: [
+          ...st.project.clips.map((c) =>
+            c.trackId === trackId && c.start + 1e-6 > clip.start ? { ...c, start: round2(c.start + shift) } : c,
+          ),
+          clip,
+        ],
+      }),
+    }))
+    useEditor.setState({ selectedClipIds: [clip.id] })
+    toast.success(`Inserted ${asset.name} — later clips pushed ${round2(shift)}s`, { duration: 1800 })
+    return true
+  },
+
+  /**
+   * OVERLAY edit (POST-5): write the source over the patched track at the
+   * playhead — overlapping material is trimmed or replaced underneath, the
+   * total track length never changes.
+   */
+  overlaySourceAtPlayhead: () => {
+    const s = get()
+    if (!s.sourceMediaId) {
+      toast('Set a source first — hover a media card and click "Set source"')
+      return false
+    }
+    const asset = s.media.find((m) => m.id === s.sourceMediaId)
+    if (!asset) return false
+    const isAudio = asset.kind === 'audio'
+    const trackId = s.resolvePatchTrack(isAudio ? 'audio' : 'video')
+    if (!trackId) {
+      toast('No unlocked track to write into')
+      return false
+    }
+    const clip = createClipFromMedia(s.project, asset, trackId, round2(s.currentTime))
+    const t0 = clip.start
+    const t1 = clip.start + clip.duration
+    s.pushHistory()
+    set((st) => {
+      const out: Clip[] = []
+      for (const c of st.project.clips) {
+        if (c.trackId !== trackId) {
+          out.push(c)
+          continue
+        }
+        const cEnd = c.start + c.duration
+        // fully covered → replaced; partially → trimmed at the overlap edge
+        if (cEnd <= t0 + 1e-6 || c.start >= t1 - 1e-6) {
+          out.push(c) // no overlap
+        } else if (c.start >= t0 - 1e-6 && cEnd <= t1 + 1e-6) {
+          // swallowed whole by the overlay
+        } else if (c.start < t0) {
+          out.push({ ...c, duration: round2(t0 - c.start) }) // head survives
+        } else {
+          const cut = round2(t1 - c.start)
+          out.push({ ...c, start: round2(t1), trimStart: round2(c.trimStart + cut * c.speed), duration: round2(cEnd - t1) })
+        }
+      }
+      return { project: withUpdatedAt({ ...st.project, clips: [...out, clip] }) }
+    })
+    useEditor.setState({ selectedClipIds: [clip.id] })
+    toast.success(`Overlaid ${asset.name} — underlying material trimmed`, { duration: 1800 })
+    return true
+  },
+
+  /**
+   * FIT TO FILL (POST-5): retime the source to EXACTLY fill the marked In–Out
+   * range — speed = source length / record span, clamped to the 0.25–4×
+   * transport limits with an honest toast when clamping bites.
+   */
+  fitToFillInOut: () => {
+    const s = get()
+    if (!s.sourceMediaId) {
+      toast('Set a source first — hover a media card and click "Set source"')
+      return false
+    }
+    if (s.inPoint === null || s.outPoint === null || s.outPoint - s.inPoint < 0.2) {
+      toast('Mark In (I) and Out (O) — the filled range needs both')
+      return false
+    }
+    const asset = s.media.find((m) => m.id === s.sourceMediaId)
+    if (!asset) return false
+    const recordSpan = round2(s.outPoint - s.inPoint)
+    const isAudio = asset.kind === 'audio'
+    const trackId = s.resolvePatchTrack(isAudio ? 'audio' : 'video')
+    if (!trackId) return false
+    // images (infinite source) fill by duration alone; video/audio retime
+    const srcSpan = asset.kind === 'image' || !(asset.duration > 0) ? 0 : Math.max(0.2, asset.duration)
+    let speed = 1
+    if (srcSpan > 0) {
+      speed = clamp(srcSpan / recordSpan, 0.25, 4)
+      if (Math.abs(speed - srcSpan / recordSpan) > 1e-6) {
+        toast(`Speed clamped to ${speed.toFixed(2)}× — outside the 0.25–4× retime range`, { duration: 2200 })
+      }
+    }
+    const clip = createClipFromMedia(s.project, asset, trackId, s.inPoint)
+    clip.duration = recordSpan
+    clip.speed = round2(speed)
+    s.pushHistory()
+    set((st) => ({
+      project: withUpdatedAt({
+        ...st.project,
+        clips: [
+          ...st.project.clips.map((c) => (c.trackId === trackId && c.start + 1e-6 > clip.start ? { ...c, start: round2(c.start + recordSpan) } : c)),
+          clip,
+        ],
+      }),
+    }))
+    useEditor.setState({ selectedClipIds: [clip.id] })
+    toast.success(`Fit to fill ${round2(recordSpan)}s @ ${clip.speed.toFixed(2)}×`, { duration: 1800 })
+    return true
+  },
+
+  /**
+   * THREE-POINT EDIT (POST-5): three marks decide the edit — record In (+
+   * optional record Out) plus the source. Both record marks → fit-to-fill;
+   * record In only → straight insert at the In point.
+   */
+  threePointEdit: () => {
+    const s = get()
+    if (!s.sourceMediaId) {
+      toast('Set a source first — hover a media card and click "Set source"')
+      return false
+    }
+    if (s.inPoint === null && s.outPoint === null) {
+      toast('Mark record points first (I / O) — that is the third point')
+      return false
+    }
+    if (s.inPoint !== null && s.outPoint !== null) return s.fitToFillInOut()
+    // record In only → insert at the In point (shift after it)
+    const hadIn = s.inPoint
+    if (hadIn !== null) useEditor.setState({ currentTime: hadIn })
+    return s.insertSourceAtPlayhead()
+  },
+
+  /**
+   * FOUR-POINT EDIT (POST-5): record In+Out plus the SELECTED clip's source
+   * range (its trim window) — the clip is retimed and placed to fill the
+   * record range exactly. Honest subset: the source In/Out come from the
+   * selected clip's current trim, not a separate source monitor.
+   */
+  fourPointEdit: () => {
+    const s = get()
+    if (s.inPoint === null || s.outPoint === null || s.outPoint - s.inPoint < 0.2) {
+      toast('Mark In (I) and Out (O) on the timeline first')
+      return false
+    }
+    const sel = s.project.clips.find((c) => s.selectedClipIds.includes(c.id))
+    if (!sel || sel.kind === 'nested') {
+      toast('Select the source clip whose trim window should fill the range')
+      return false
+    }
+    const recordSpan = round2(s.outPoint - s.inPoint)
+    const srcSpan = Math.max(0.2, sel.duration * sel.speed)
+    const speed = clamp(srcSpan / recordSpan, 0.25, 4)
+    if (Math.abs(speed - srcSpan / recordSpan) > 1e-6) {
+      toast(`Speed clamped to ${speed.toFixed(2)}× — outside the 0.25–4× retime range`, { duration: 2200 })
+    }
+    s.pushHistory()
+    set((st) => ({
+      project: withUpdatedAt({
+        ...st.project,
+        clips: st.project.clips.map((c) =>
+          c.id === sel.id ? { ...c, start: s.inPoint!, duration: recordSpan, speed: round2(speed) } : c,
+        ),
+      }),
+    }))
+    toast.success(`Four-point fill: ${sel.name} → ${round2(recordSpan)}s @ ${speed.toFixed(2)}×`, { duration: 2000 })
+    return true
+  },
+
+  /**
+   * LINK A/V (POST-5): exactly one video/image + one audio clip selected →
+   * they share a linkId and edit as one while Linked Selection is on
+   * (selecting either selects both; moving either moves both).
+   */
+  linkSelectedAv: () => {
+    const s = get()
+    if (s.selectedClipIds.length !== 2) {
+      toast('Select exactly two clips — the visual and its audio')
+      return false
+    }
+    const [a, b] = s.selectedClipIds.map((id) => s.project.clips.find((c) => c.id === id)!)
+    const visual = [a, b].find((c) => c.kind === 'video' || c.kind === 'image')
+    const audio = [a, b].find((c) => c.kind === 'audio')
+    if (!visual || !audio) {
+      toast('Linking needs one visual clip + one audio clip')
+      return false
+    }
+    const linkId = uid('link_')
+    s.pushHistory()
+    set((st) => ({
+      project: withUpdatedAt({
+        ...st.project,
+        clips: st.project.clips.map((c) => (c.id === visual.id || c.id === audio.id ? { ...c, linkId } : c)),
+      }),
+    }))
+    toast.success('Linked — they now select and move together', { duration: 1600 })
+    return true
+  },
+
+  /**
+   * DURATION TOOL (POST-5): set an exact duration — media clips retime
+   * automatically (speed = source span / new duration, clamped 0.25–4× with
+   * honest feedback); text/sticker/image just change length.
+   */
+  setClipDurationExact: (id, seconds) => {
+    const s = get()
+    const clip = s.project.clips.find((c) => c.id === id)
+    if (!clip) return false
+    const dur = clamp(round2(seconds), 0.1, 3600)
+    const isTimedMedia = clip.kind === 'video' || clip.kind === 'audio'
+    let speed = clip.speed
+    let clampedNote = ''
+    if (isTimedMedia && clip.sourceDuration > 0.5) {
+      const srcSpan = clip.duration * clip.speed
+      speed = clamp(srcSpan / dur, 0.25, 4)
+      if (Math.abs(speed - srcSpan / dur) > 1e-6) clampedNote = ` (speed clamped to ${speed.toFixed(2)}×)`
+    }
+    s.pushHistory()
+    set((st) => ({
+      project: withUpdatedAt({
+        ...st.project,
+        clips: st.project.clips.map((c) => (c.id === id ? { ...c, duration: dur, speed: round2(speed) } : c)),
+      }),
+    }))
+    toast.success(`Duration set to ${dur}s${clampedNote}`, { duration: 1800 })
+    return true
+  },
+
+  toggleGlobalFxMute: () => {
+    const s = get()
+    const next = !(s.project.globalFxMute === true)
+    s.pushHistory()
+    set({ project: withUpdatedAt({ ...s.project, globalFxMute: next }) })
+    toast[next ? 'success' : 'info'](
+      next
+        ? 'Global FX mute ON — keys, grades, LUTs, vision FX and overlays bypassed'
+        : 'Global FX mute OFF — every effect back in the chain',
+      { duration: 2200 },
+    )
+  },
 
   jklAction: (key) => {
     const s = get()

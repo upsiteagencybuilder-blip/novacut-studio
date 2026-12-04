@@ -1571,7 +1571,12 @@ class PreviewEngine {
       this.trackerRt.clear()
     }
 
-    const changed = applyPixelEffects(img, {
+    // POST-5 — global FX mute: the fx canvas still runs (crop is geometry, not
+    // an effect) but every pixel effect is skipped — the raw source shows through
+    const fxMuted = this.snapshotFn?.().project.globalFxMute === true
+    const changed = fxMuted
+      ? false
+      : applyPixelEffects(img, {
       chroma: clip.chromaKey?.enabled ? clip.chromaKey : undefined,
       // batch 3 — difference keyer: sample the captured clean plate at fx size
       plate:
@@ -2134,7 +2139,7 @@ class PreviewEngine {
     // chain (clip's own first, then the topmost adjustment that carries one)
     // Day 13: noColorFx (compare-split original pass) strips ALL color FX —
     // no filters, no grade, no LUT, no chroma, no adjustments
-    const noFx = this.noColorFx
+    const noFx = this.noColorFx || project.globalFxMute === true
     let effFilters = noFx ? DEFAULT_FILTERS : clip.filters
     let effGrade: ColorGrade | undefined = noFx ? undefined : clip.colorGrade
     let adjLut: LutData | null = null
@@ -2182,7 +2187,7 @@ class PreviewEngine {
     // ---- mega-effects overlay pre-pass (shake / zoomPulse alter the transform) ----
     let ovDraw: OverlayDraw | null = null
     let overlayIntensity = 0
-    if (clip.overlay && clip.kind !== 'audio') {
+    if (clip.overlay && clip.kind !== 'audio' && !noFx) {
       overlayIntensity = clamp(clip.overlay.intensity, 0, 1)
       if (overlayIntensity > 0.001) {
         try {
@@ -2216,7 +2221,7 @@ class PreviewEngine {
     // Vision applies to MEDIA clips' pixels only; text/sticker draw straight to
     // the main canvas and intentionally skip vision (documented limitation).
     let vis: ActiveVision | null = null
-    if (clip.vision && (clip.kind === 'video' || clip.kind === 'image') && !adj.length && !this.noColorFx) {
+    if (clip.vision && (clip.kind === 'video' || clip.kind === 'image') && !adj.length && !noFx) {
       const vi = clamp(clip.vision.intensity, 0, 1)
       if (vi > 0.001) {
         try {
@@ -2898,7 +2903,10 @@ class PreviewEngine {
     // animated tracking must be applied before measuring so wrap/bounds agree
     if (animTracking !== null && supportsLetterSpacing) ctxAny.letterSpacing = `${animTracking}px`
 
-    const lines = this.wrapLines(ctx, content, maxWidth)
+    // POST-5 — vertical layout: one glyph per row stacked top→bottom, each
+    // centered (CJK titles / side captions); everything downstream (bg box,
+    // gradient, per-line paint) works unchanged because a "line" is a glyph
+    const lines = style.vertical ? [...content.replace(/\n/g, '')] : this.wrapLines(ctx, content, maxWidth)
     const lineH = style.fontSize * style.lineHeight
     const totalH = lines.length * lineH
 
@@ -2958,11 +2966,13 @@ class PreviewEngine {
       ctx.clip()
     }
 
+    const effAlign: 'left' | 'center' | 'right' = style.vertical ? 'center' : style.align
+
     // background
     if (style.background) {
       const pad = style.backgroundPadding
       ctx.fillStyle = style.background
-      const bx = style.align === 'left' ? -pad : style.align === 'right' ? -maxW - pad : -maxW / 2 - pad
+      const bx = effAlign === 'left' ? -pad : effAlign === 'right' ? -maxW - pad : -maxW / 2 - pad
       const bw = maxW + pad * 2
       const by = -totalH / 2 - pad
       const bh = totalH + pad * 2
@@ -2989,10 +2999,10 @@ class PreviewEngine {
     }
 
     ctx.textBaseline = 'middle'
-    ctx.textAlign = style.align
-    const anchorX = style.align === 'left' ? 0 : style.align === 'right' ? -maxW : 0
+    ctx.textAlign = effAlign
+    const anchorX = effAlign === 'left' ? 0 : effAlign === 'right' ? -maxW : 0
     // when textAlign=left we anchor at -maxW/2 so the block stays centered
-    const drawX = style.align === 'left' ? -maxW / 2 : style.align === 'right' ? maxW / 2 : 0
+    const drawX = effAlign === 'left' ? -maxW / 2 : effAlign === 'right' ? maxW / 2 : 0
 
     const paintLines = (offsetX: number, fillOverride?: string) => {
       for (let i = 0; i < lines.length; i++) {

@@ -38,6 +38,21 @@ import {
   Trash2,
   ZoomIn,
   ZoomOut,
+  Hand,
+  PenTool,
+  Type,
+  Square,
+  Circle,
+  Pentagon,
+  Spline,
+  FastForward,
+  ArrowRightToLine,
+  ArrowDownToLine,
+  Expand,
+  ListStart,
+  Link2,
+  Wrench,
+  CircleSlash,
 } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -82,6 +97,11 @@ export function TimelineToolbar({ className }: TimelineToolbarProps) {
   const outPoint = useEditor((s) => s.outPoint)
   const [detecting, setDetecting] = useState(false)
   const analyzing = useEditor((s) => s.analyzingHighlights)
+  // POST-5 — global FX mute + linked selection live as toolbar toggles
+  const globalFxMute = useEditor((s) => s.project.globalFxMute === true)
+  const linkedSelection = useEditor((s) => s.linkedSelection)
+  const sourceMediaId = useEditor((s) => s.sourceMediaId)
+  const sourceName = useEditor((s) => (s.sourceMediaId ? s.media.find((m) => m.id === s.sourceMediaId)?.name ?? null : null))
 
   /* UX60 Phase 2 — Pro-wall deep links land here as window events */
   useEffect(() => {
@@ -711,6 +731,115 @@ export function TimelineToolbar({ className }: TimelineToolbarProps) {
         <TooltipContent side="bottom">Slide (U) — drag a clip between its neighbors; they stretch to absorb it</TooltipContent>
       </Tooltip>
 
+      {/* ---- POST-5 toolbox: hand / zoom / rate stretch / pen / type / shapes / free draw ---- */}
+      <DropdownMenu>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <DropdownMenuTrigger asChild>
+              <Button
+                variant="ghost"
+                size="icon"
+                data-nc-toolbox
+                aria-label="Toolbox — pan, zoom, rate stretch, pen, type, shapes and free-draw tools"
+                className={cn(
+                  TOOL_BTN,
+                  ['hand', 'zoom', 'rate', 'pen', 'type', 'vtype', 'shape-rect', 'shape-ellipse', 'shape-poly', 'draw'].includes(toolMode) &&
+                    'nc-gradient text-white hover:opacity-90',
+                )}
+              >
+                <Wrench className="size-4" />
+              </Button>
+            </DropdownMenuTrigger>
+          </TooltipTrigger>
+          <TooltipContent side="bottom">Toolbox — pan / zoom / rate stretch / pen / type / shapes / draw</TooltipContent>
+        </Tooltip>
+        <DropdownMenuContent align="start" className="nc-glass-strong border-(--nc-line)">
+          {([
+            { id: 'hand', icon: Hand, label: 'Hand Tool (H)', hint: 'Pan the timeline by dragging' },
+            { id: 'zoom', icon: ZoomIn, label: 'Zoom Tool (Z)', hint: 'Drag a ruler range to fill the view' },
+            { id: 'rate', icon: FastForward, label: 'Rate Stretch Tool (R)', hint: 'Drag a clip edge to retime it' },
+            { id: 'pen', icon: PenTool, label: 'Pen Tool (P)', hint: 'Click a clip to drop a keyframe' },
+            { id: 'type', icon: Type, label: 'Type Tool (T)', hint: 'Click the preview to place text' },
+            { id: 'vtype', icon: Type, label: 'Vertical Type (Alt+T)', hint: 'Glyphs stack top-to-bottom' },
+            { id: 'shape-rect', icon: Square, label: 'Rectangle Tool (Alt+R)', hint: 'Drag on the preview' },
+            { id: 'shape-ellipse', icon: Circle, label: 'Ellipse Tool (Alt+E)', hint: 'Drag on the preview' },
+            { id: 'shape-poly', icon: Pentagon, label: 'Polygon Tool (Alt+P)', hint: 'Drag on the preview' },
+            { id: 'draw', icon: Spline, label: 'Free Draw (Alt+D)', hint: 'Sketch a hand-drawn stroke' },
+          ] as const).map((t) => (
+            <DropdownMenuItem
+              key={t.id}
+              data-nc-toolbox-item={t.id}
+              onClick={() => {
+                const st = useEditor.getState()
+                const next = st.toolMode === t.id ? 'select' : (t.id as typeof st.toolMode)
+                st.setToolMode(next)
+                toast(next === 'select' ? 'Select tool' : `${t.label.replace(/ \(.*\)$/, '')} — ${t.hint}`, { duration: 1600 })
+              }}
+            >
+              <t.icon className="mr-2 size-3.5" />
+              <span className="flex-1">{t.label}</span>
+              {toolMode === t.id && <span className="text-[10px] text-amber-300">active</span>}
+            </DropdownMenuItem>
+          ))}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={() => useEditor.getState().selectTrackForward()}>
+            <ChevronsRight className="mr-2 size-3.5" />
+            Select Forward from Playhead
+          </DropdownMenuItem>
+          <DropdownMenuItem onClick={() => useEditor.getState().selectTrackBackward()}>
+            <ChevronsLeftRight className="mr-2 size-3.5" />
+            Select Backward from Playhead
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+
+      {/* POST-5 — global FX mute: one tap bypasses every pixel effect */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Toggle
+            size="sm"
+            pressed={globalFxMute}
+            onPressedChange={() => useEditor.getState().toggleGlobalFxMute()}
+            aria-label={globalFxMute ? 'Global FX mute is on — all pixel effects bypassed' : 'Global FX mute — bypass every effect at once'}
+            data-nc-global-fx-mute
+            className={cn(
+              'h-8 w-8 px-0',
+              globalFxMute
+                ? 'nc-gradient text-white hover:opacity-90'
+                : 'text-foreground/65 hover:bg-(--nc-panel-strong) hover:text-foreground',
+            )}
+          >
+            <CircleSlash className="size-4" />
+          </Toggle>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">Global FX mute — compare clean output (keys, grades, LUTs, vision FX, overlays bypass)</TooltipContent>
+      </Tooltip>
+
+      {/* POST-5 — linked selection: linked A/V select and move together */}
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <Toggle
+            size="sm"
+            pressed={linkedSelection}
+            onPressedChange={(on) => {
+              useEditor.getState().setLinkedSelection(on)
+              toast(on ? 'Linked selection ON — linked audio/video edit as one' : 'Linked selection OFF — clips edit independently', { duration: 1600 })
+            }}
+            aria-label={linkedSelection ? 'Linked selection is on' : 'Linked selection is off'}
+            data-nc-linked-selection
+            className={cn(
+              'h-8 w-8 px-0',
+              linkedSelection
+                ? 'nc-gradient text-white hover:opacity-90'
+                : 'text-foreground/65 hover:bg-(--nc-panel-strong) hover:text-foreground',
+            )}
+          >
+            <Link2 className="size-4" />
+          </Toggle>
+        </TooltipTrigger>
+        <TooltipContent side="bottom">Linked selection — a clip selects/moves with its linked partner (link two clips via the Pro wall)</TooltipContent>
+      </Tooltip>
+
       {/* In / Out points — mark, go-to, clear, lift, extract */}
       <DropdownMenu>
         <Tooltip>
@@ -753,6 +882,60 @@ export function TimelineToolbar({ className }: TimelineToolbarProps) {
           <DropdownMenuItem disabled={outPoint === null} onClick={() => outPoint !== null && useEditor.getState().setCurrentTime(outPoint)}>
             <StepForward className="mr-2 size-3.5" />
             Go to Out (Shift+O)
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          {/* POST-5 — three-point editing family: the source is set on a media
+              card ("Set source"), the record marks come from In/Out */}
+          <DropdownMenuLabel className="text-[10px] uppercase tracking-wider text-foreground/40">
+            Source edits{sourceName ? ` · ${sourceName}` : ''}
+          </DropdownMenuLabel>
+          <DropdownMenuItem
+            data-nc-insert-edit
+            onClick={() => {
+              useEditor.getState().insertSourceAtPlayhead()
+            }}
+          >
+            <ArrowRightToLine className="mr-2 size-3.5" />
+            Insert at playhead — push later clips
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            data-nc-overlay-edit
+            onClick={() => {
+              useEditor.getState().overlaySourceAtPlayhead()
+            }}
+          >
+            <ArrowDownToLine className="mr-2 size-3.5" />
+            Overlay at playhead — replace underneath
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            data-nc-fit-fill-edit
+            disabled={inPoint === null || outPoint === null}
+            onClick={() => {
+              useEditor.getState().fitToFillInOut()
+            }}
+          >
+            <Expand className="mr-2 size-3.5" />
+            Fit to Fill In–Out (retime)
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            data-nc-three-point-edit
+            disabled={inPoint === null && outPoint === null}
+            onClick={() => {
+              useEditor.getState().threePointEdit()
+            }}
+          >
+            <ListStart className="mr-2 size-3.5" />
+            Three-point edit (In + source)
+          </DropdownMenuItem>
+          <DropdownMenuItem
+            data-nc-four-point-edit
+            disabled={inPoint === null || outPoint === null}
+            onClick={() => {
+              useEditor.getState().fourPointEdit()
+            }}
+          >
+            <ListStart className="mr-2 size-3.5 opacity-60" />
+            Four-point edit (In/Out + selected clip)
           </DropdownMenuItem>
           <DropdownMenuSeparator />
           <DropdownMenuItem

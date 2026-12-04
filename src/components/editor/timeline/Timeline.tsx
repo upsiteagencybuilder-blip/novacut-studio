@@ -214,6 +214,39 @@ export function Timeline() {
   /* shared scrub drag for the ruler and the playhead handle */
   const beginScrub = useCallback(
     (e: ReactPointerEvent<HTMLElement>) => {
+      // POST-5 — zoom tool: drag a ruler range and it fills the view on release
+      // (a plain click zooms one step in; Alt-click zooms out)
+      if (useEditor.getState().toolMode === 'zoom') {
+        if (e.button !== 0) return
+        e.preventDefault()
+        e.stopPropagation()
+        const el = scrollRef.current
+        if (!el) return
+        const rect = el.getBoundingClientRect()
+        const tAt = (cx: number) => Math.max(0, (cx - rect.left + el.scrollLeft - HEADER_WIDTH) / zoomRef.current)
+        const t0 = tAt(e.clientX)
+        const onUp = (ev: PointerEvent) => {
+          window.removeEventListener('pointerup', onUp)
+          window.removeEventListener('pointercancel', onUp)
+          const st2 = useEditor.getState()
+          const t1 = tAt(ev.clientX)
+          const span = Math.abs(t1 - t0)
+          if (span < 0.25) {
+            // plain click = one zoom step (alt/shift-click steps out)
+            st2.setZoom(ev.altKey || ev.shiftKey ? zoomRef.current / 1.25 : zoomRef.current * 1.25)
+            return
+          }
+          const newZoom = clamp((el.clientWidth - HEADER_WIDTH) / span, 4, 4000)
+          st2.setZoom(newZoom)
+          const center = (t0 + t1) / 2
+          requestAnimationFrame(() => {
+            el.scrollLeft = Math.max(0, center * newZoom - (el.clientWidth - HEADER_WIDTH) / 2)
+          })
+        }
+        window.addEventListener('pointerup', onUp)
+        window.addEventListener('pointercancel', onUp)
+        return
+      }
       if (e.button !== 0) return
       e.preventDefault()
       e.stopPropagation()
@@ -235,6 +268,46 @@ export function Timeline() {
     },
     [seekFromClientX],
   )
+
+  /* POST-5 — hand tool: capture-phase pan drag over the whole timeline body;
+     stopPropagation in the capture phase keeps lanes/clips from starting
+     their own drags while the hand is armed */
+  const beginHandPan = useCallback((e: React.PointerEvent<HTMLDivElement>) => {
+    if (useEditor.getState().toolMode !== 'hand') return
+    if (e.button !== 0) return
+    const el = scrollRef.current
+    if (!el) return
+    e.preventDefault()
+    e.stopPropagation()
+    try {
+      el.setPointerCapture(e.pointerId)
+    } catch {
+      /* synthetic pointers */
+    }
+    const startX = e.clientX
+    const startY = e.clientY
+    const sl = el.scrollLeft
+    const stTop = el.scrollTop
+    document.body.style.userSelect = 'none'
+    const onMove = (ev: PointerEvent) => {
+      el.scrollLeft = Math.max(0, sl - (ev.clientX - startX))
+      el.scrollTop = Math.max(0, stTop - (ev.clientY - startY))
+    }
+    const onUp = (ev: PointerEvent) => {
+      el.removeEventListener('pointermove', onMove)
+      el.removeEventListener('pointerup', onUp)
+      el.removeEventListener('pointercancel', onUp)
+      try {
+        if (el.hasPointerCapture(ev.pointerId)) el.releasePointerCapture(ev.pointerId)
+      } catch {
+        /* synthetic pointers */
+      }
+      document.body.style.userSelect = ''
+    }
+    el.addEventListener('pointermove', onMove)
+    el.addEventListener('pointerup', onUp)
+    el.addEventListener('pointercancel', onUp)
+  }, [])
 
   const handleDragChange = useCallback((d: ClipDragInfo | null) => {
     setDragInfo(d)
@@ -339,7 +412,8 @@ export function Timeline() {
             ref={scrollRef}
             id="nc-timeline-scroll"
             onScroll={handleScroll}
-            className={cn('absolute inset-0 overflow-auto', dragInfo && 'cursor-grabbing select-none', toolMode === 'razor' && 'cursor-crosshair')}
+            onPointerDownCapture={beginHandPan}
+            className={cn('absolute inset-0 overflow-auto', dragInfo && 'cursor-grabbing select-none', toolMode === 'razor' && 'cursor-crosshair', toolMode === 'hand' && 'cursor-grab active:cursor-grabbing', toolMode === 'pen' && 'cursor-crosshair', toolMode === 'rate' && 'cursor-ew-resize', toolMode === 'zoom' && 'cursor-zoom-in')}
           >
             <div className="relative" style={{ width: contentWidth }}>
               {/* ruler row with sticky add-track corner */}
@@ -579,6 +653,24 @@ function TrackHeader({ track, canRemove }: { track: Track; canRemove: boolean })
   const KindIcon = track.kind === 'video' ? Film : track.kind === 'overlay' ? Layers : AudioLines
   const patch = (p: Partial<Track>) => useEditor.getState().updateTrack(track.id, p, `track-${track.id}`)
   const iconClass = 'size-[13px]'
+  // POST-5 — source patching / track targeting: the V/A chip aims Insert &
+  // Overlay writes at this track (click to arm, click again to release)
+  const patchV = useEditor((s) => s.patchV)
+  const patchA = useEditor((s) => s.patchA)
+  const isVisualTrack = track.kind !== 'audio'
+  const targeted = isVisualTrack ? patchV === track.id : patchA === track.id
+  const togglePatch = () => {
+    const st = useEditor.getState()
+    const side = isVisualTrack ? 'video' : 'audio'
+    const next = targeted ? null : track.id
+    st.setPatch(side, next)
+    toast[targeted ? 'info' : 'success'](
+      targeted
+        ? `Patch released — ${track.name} no longer receives edits`
+        : `Patched — Insert / Overlay write into ${track.name}`,
+      { duration: 1600 },
+    )
+  }
 
   return (
     <div
@@ -590,6 +682,24 @@ function TrackHeader({ track, canRemove }: { track: Track; canRemove: boolean })
     >
       <KindIcon className={cn('size-[14px] shrink-0', track.kind === 'audio' ? 'text-emerald-400/70' : 'text-fuchsia-300/60')} />
       <span className="min-w-0 flex-1 truncate text-[11px] text-foreground/80">{track.name}</span>
+
+      {/* POST-5 — patch target chip (V for visual tracks, A for audio) */}
+      <button
+        type="button"
+        data-nc-patch-chip
+        aria-pressed={targeted}
+        aria-label={targeted ? `Patch target — ${track.name} receives Insert and Overlay edits (click to release)` : `Set ${track.name} as the patch target for Insert and Overlay edits`}
+        onClick={togglePatch}
+        title={targeted ? 'Patch target — Insert/Overlay write here (click to release)' : 'Patch target — Insert/Overlay write here'}
+        className={cn(
+          'flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded border font-mono text-[9px] leading-none transition-colors',
+          targeted
+            ? 'border-amber-400/70 bg-amber-400/20 text-amber-300'
+            : 'border-(--nc-line) text-foreground/35 hover:text-foreground/70',
+        )}
+      >
+        {isVisualTrack ? 'V' : 'A'}
+      </button>
 
       <button
         type="button"

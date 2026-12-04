@@ -58,12 +58,19 @@ Trim and cut on a multi-track timeline, add text, stickers, cinematic filters an
 - Device-key based project backup/restore to Turso, share links, versioned snapshots, feedback —
   all self-gated; the editor stays 100% functional signed-out (local-first)
 
+### Post-v1.1.0 honesty batches (planned → live, every flip proven)
+- **Batch 1 — Transitions v4** — special bridge render paths (additive/non-additive dissolve, page turn, flip, ripple, swirl), 60 new definitions
+- **Batch 2 — Sound / Filters / Delivery** — dynamics & repair DSP, IR library, spatializer, submix buses, Foley sampler, sync tool; 22 new vision kernels; real AVI/MOV muxers, HEVC probe, device presets, metadata
+- **Batch 3 — VFX** — 5-engine keying suite (classic/ultra/delta/linear/difference), matte tools, spill suppressor, 10 pixel-kernel blend modes; **plus the color pipeline** (secondary stack, power windows, magic mask, motion tracker, sizing palette, color bars) that shipped alongside it
+- **Timeline batch (POST-5)** — 26 flips: track select fwd/bwd, hand & zoom tools, rate stretch, pen (keyframe at click), type + vertical type, rectangle/ellipse/polygon/free-draw preview tools, rotation handle, insert/overlay/fit-to-fill/3-point/4-point source editing with track patching (V/A chips), linked A/V selection, duration tool, global FX mute
+- Running census after the Timeline batch: **Live · 468 / Beta · 8 / Roadmap · 133 / Roles · 140 (All · 749)**
+
 ---
 
 ## Honesty rule
 
 Every user-facing entry point does what it says. Planned-but-missing features are labeled
-**planned** in the Pro Toolkit catalog (336 live · 8 beta · 265 planned) and never fake behavior.
+**planned** in the Pro Toolkit catalog (468 live · 8 beta · 133 planned · 140 roles) and never fake behavior.
 Numbers shown in the UI (storage, startup ms, cache files, command counts) are **measured live**.
 
 ---

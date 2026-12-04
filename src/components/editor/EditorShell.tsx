@@ -330,6 +330,59 @@ function useKeyboardShortcuts() {
           s.setToolMode('slide')
           toast('Slide — neighbors absorb the move', { duration: 1400 })
           break
+        // ---- POST-5 tools: H hand · R rate stretch · P pen · T type + Alt shape set ----
+        case 'h':
+        case 'H':
+          s.setToolMode(s.toolMode === 'hand' ? 'select' : 'hand')
+          toast(s.toolMode === 'hand' ? 'Hand — drag to pan the timeline' : 'Select tool', { duration: 1400 })
+          break
+        case 'r':
+        case 'R':
+          if (e.altKey) {
+            s.setToolMode(s.toolMode === 'shape-rect' ? 'select' : 'shape-rect')
+            toast(s.toolMode === 'shape-rect' ? 'Rectangle — drag on the preview' : 'Select tool', { duration: 1400 })
+          } else {
+            s.setToolMode(s.toolMode === 'rate' ? 'select' : 'rate')
+            toast(s.toolMode === 'rate' ? 'Rate stretch — drag a clip edge to retime it' : 'Select tool', { duration: 1400 })
+          }
+          break
+        case 'p':
+        case 'P':
+          if (e.altKey) {
+            s.setToolMode(s.toolMode === 'shape-poly' ? 'select' : 'shape-poly')
+            toast(s.toolMode === 'shape-poly' ? 'Polygon — drag on the preview' : 'Select tool', { duration: 1400 })
+          } else {
+            s.setToolMode(s.toolMode === 'pen' ? 'select' : 'pen')
+            toast(s.toolMode === 'pen' ? 'Pen — click a clip to drop a keyframe there' : 'Select tool', { duration: 1400 })
+          }
+          break
+        case 't':
+        case 'T':
+          if (e.altKey) {
+            s.setToolMode(s.toolMode === 'vtype' ? 'select' : 'vtype')
+            toast(s.toolMode === 'vtype' ? 'Vertical type — click the preview, glyphs stack top→bottom' : 'Select tool', { duration: 1600 })
+          } else {
+            s.setToolMode(s.toolMode === 'type' ? 'select' : 'type')
+            toast(s.toolMode === 'type' ? 'Type — click the preview to place text' : 'Select tool', { duration: 1400 })
+          }
+          break
+        case 'e':
+        case 'E':
+          if (e.altKey) {
+            s.setToolMode(s.toolMode === 'shape-ellipse' ? 'select' : 'shape-ellipse')
+            toast(s.toolMode === 'shape-ellipse' ? 'Ellipse — drag on the preview' : 'Select tool', { duration: 1400 })
+          }
+          break
+        case 'z':
+        case 'Z':
+          if (e.shiftKey) {
+            e.preventDefault()
+            s.zoomFit()
+          } else if (!e.altKey) {
+            s.setToolMode(s.toolMode === 'zoom' ? 'select' : 'zoom')
+            toast(s.toolMode === 'zoom' ? 'Zoom tool — drag a ruler range to fill the view' : 'Select tool', { duration: 1400 })
+          }
+          break
         case 'q':
         case 'Q': {
           const ok = s.rippleTrimEndToPlayhead()
@@ -354,13 +407,6 @@ function useKeyboardShortcuts() {
           toast[ok ? 'success' : 'info'](ok ? 'Range extracted — gap closed' : 'Mark In (I) and Out (O) first', { duration: 1800 })
           break
         }
-        case 'z':
-        case 'Z':
-          if (e.shiftKey) {
-            e.preventDefault()
-            s.zoomFit()
-          }
-          break
         case 's':
         case 'S': {
           const before = s.project.clips.length
@@ -370,6 +416,11 @@ function useKeyboardShortcuts() {
         }
         case 'd':
         case 'D': {
+          if (e.altKey) {
+            s.setToolMode(s.toolMode === 'draw' ? 'select' : 'draw')
+            toast(s.toolMode === 'draw' ? 'Free draw — sketch on the preview' : 'Select tool', { duration: 1400 })
+            break
+          }
           if (s.selectedClipIds.length > 1) {
             const n = s.selectedClipIds.length
             s.duplicateSelected()

@@ -272,6 +272,20 @@ export function ClipBlock({
       }
       return
     }
+    // POST-5 — pen tool: click drops a keyframe at that instant (audio clips
+    // get volume keys, visual clips get opacity keys — the current value)
+    if (st.toolMode === 'pen') {
+      if (e.button !== 0) return
+      e.preventDefault()
+      e.stopPropagation()
+      const rect = e.currentTarget.getBoundingClientRect()
+      const local = clamp(clip.start + (e.clientX - rect.left) / zoom - clip.start, 0.02, Math.max(0.02, clip.duration - 0.02))
+      if (clip.kind === 'audio') st.addKeyframeAt(clip.id, 'volume', round2(local), clip.volume)
+      else st.addKeyframeAt(clip.id, 'opacity', round2(local), clip.transform.opacity)
+      setTip(`Key @ ${formatShortTime(local)} · ${clip.kind === 'audio' ? 'volume' : 'opacity'} = ${(clip.kind === 'audio' ? clip.volume : clip.transform.opacity).toFixed(2)}`)
+      window.setTimeout(() => setTip(null), 1400)
+      return
+    }
     const attr = (e.target as HTMLElement).closest('[data-drag]')?.getAttribute('data-drag')
     const mode = attr === 'trim-start' || attr === 'trim-end' ? attr : 'move'
     // compound edges don't trim — the span is derived from its contents
@@ -395,6 +409,24 @@ export function ClipBlock({
     }
 
     if (modeRef.current === 'trim-start') {
+      // POST-5 — RATE STRETCH: the head drag retimes the clip — the same source
+      // span fills the new duration (speed = sourceSpan / newDuration; the drag
+      // bounds ARE the 0.25–4× clamp) while trimStart stays on its frame
+      if (st.toolMode === 'rate') {
+        if (!isMedia) {
+          setTip('Rate stretch needs video/audio — this clip has no source media')
+          return
+        }
+        const srcSpan = orig.duration * orig.speed
+        const minStart = Math.max(0, orig.start + orig.duration - srcSpan / 0.25)
+        const maxStart = orig.start + orig.duration - MIN_CLIP_DURATION
+        const newStart = clamp(orig.start + dx, minStart, maxStart)
+        const newDuration = round2(orig.start + orig.duration - newStart)
+        const newSpeed = round2(srcSpan / newDuration)
+        st.updateClip(clip.id, { start: round2(newStart), duration: newDuration, speed: newSpeed }, `rate-${clip.id}`)
+        setTip(`Rate ${newSpeed.toFixed(2)}× · ${formatShortTime(newDuration)} (source span kept)`)
+        return
+      }
       // ROLL — with an adjacent left neighbor the grabbed cut ROLLS: the
       // neighbor's tail and this clip's head exchange material while the total
       // track length (and every other clip) stays untouched
@@ -476,6 +508,21 @@ export function ClipBlock({
     }
 
     // trim-end
+    // POST-5 — RATE STRETCH: the tail drag retimes — the same source span fills
+    // the new duration (speed = sourceSpan / newDuration, drag bounds = clamp)
+    if (st.toolMode === 'rate') {
+      if (!isMedia) {
+        setTip('Rate stretch needs video/audio — this clip has no source media')
+        return
+      }
+      const srcSpan = orig.duration * orig.speed
+      const maxDuration = Math.max(MIN_CLIP_DURATION, Math.min(srcSpan / 0.25, 3600))
+      const newDuration = clamp(orig.duration + dx, MIN_CLIP_DURATION, maxDuration)
+      const newSpeed = round2(srcSpan / newDuration)
+      st.updateClip(clip.id, { duration: round2(newDuration), speed: newSpeed }, `rate-${clip.id}`)
+      setTip(`Rate ${newSpeed.toFixed(2)}× · ${formatShortTime(newDuration)} (source span kept)`)
+      return
+    }
     // ROLL — with an adjacent right neighbor the cut between them rolls:
     // this clip's tail grows/shrinks while the neighbor's head gives/takes,
     // total track length unchanged

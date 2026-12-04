@@ -53,6 +53,7 @@ import {
   Sun,
   Tags,
   Timer,
+  MoveVertical,
   Trash2,
   Type,
   Underline,
@@ -667,6 +668,21 @@ function TextSection({ clip }: { clip: Clip }) {
           </SelectItem>
         ))}
       </SelectRow>
+
+      {/* POST-5 — vertical layout: glyphs stack top→bottom (CJK titles, side
+          captions); rendered by the engine for preview AND export */}
+      <div className="flex items-center gap-2">
+        <span className="flex flex-1 items-center gap-1.5 text-[11px] text-muted-foreground">
+          <MoveVertical className="h-3 w-3" />
+          Vertical text
+        </span>
+        <Switch
+          checked={!!style.vertical}
+          onCheckedChange={(on) => patch({ vertical: on }, true)}
+          data-nc-vertical-text
+          aria-label="Vertical text — stack glyphs top to bottom"
+        />
+      </div>
 
       <SliderRow
         label="Size"
@@ -4973,6 +4989,8 @@ function SingleClipEditor({ clip }: { clip: Clip }) {
   const replaceClipMedia = useEditor((s) => s.replaceClipMedia)
   const insertFreezeFrame = useEditor((s) => s.insertFreezeFrame)
   const extractAudioFromVideo = useEditor((s) => s.extractAudioFromVideo)
+  // POST-5 — duration tool (exact duration + automatic retime)
+  const setClipDurationExact = useEditor((s) => s.setClipDurationExact)
   // UX60 Phase 7 (Days 53–54) — keyframe-at-playhead is a BOOLEAN selector:
   // this whole editor re-renders only when a keyframe lands on / leaves the
   // playhead, not on every frame of playback (kfAt does the exact per-
@@ -5317,6 +5335,33 @@ function SingleClipEditor({ clip }: { clip: Clip }) {
             onChange={changeSpeed}
             format={fmtX}
           />
+          {/* POST-5 — duration tool: exact duration with automatic retime
+              (video/audio compensate speed, clamped 0.25–4×; other kinds just
+              change length). Enter or blur commits — one undo step. */}
+          <div className="flex items-center gap-2">
+            <span className="flex flex-1 items-center gap-1.5 text-[11px] text-muted-foreground">
+              <Timer className="h-3 w-3" />
+              Duration (s)
+            </span>
+            <Input
+              type="number"
+              step="0.1"
+              min="0.1"
+              data-nc-duration-input
+              aria-label="Clip duration in seconds — media clips retime automatically"
+              defaultValue={clip.duration.toFixed(2)}
+              key={`${clip.id}-${clip.duration}`}
+              onBlur={(e) => {
+                const v = parseFloat(e.target.value)
+                if (!Number.isFinite(v) || Math.abs(v - clip.duration) < 0.01) return
+                setClipDurationExact(clip.id, v)
+              }}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') (e.target as HTMLInputElement).blur()
+              }}
+              className="h-7 w-20 bg-(--nc-panel) text-right text-xs tabular-nums"
+            />
+          </div>
           {/* speed ramping — pro-only surface (hidden in Simple mode; the plain
               Speed slider above still works, UX60 Phase 4) */}
           {!simpleMode && clip.kind === 'video' && (

@@ -185,6 +185,91 @@ function useToolAction() {
         openPropsSection('chroma')
         toast('Spill suppressor lives at the top of Green Screen — it works with the key OFF too')
       },
+      /* ---- POST-5 — timeline batch: tools, three-point family, linking, mute ---- */
+      'tool-hand': () => {
+        useEditor.getState().setToolMode('hand')
+        toast('Hand tool — drag the timeline body to pan')
+      },
+      'tool-zoom': () => {
+        useEditor.getState().setToolMode('zoom')
+        toast('Zoom tool — drag a ruler range to fill the view (click steps in, Alt-click out)')
+      },
+      'tool-rate': () => {
+        useEditor.getState().setToolMode('rate')
+        toast('Rate stretch — drag a clip edge; the same source span retimes into the new length')
+      },
+      'tool-pen': () => {
+        useEditor.getState().setToolMode('pen')
+        toast('Pen tool — click a clip to drop a keyframe (opacity on visuals, volume on audio)')
+      },
+      'tool-type': () => {
+        useEditor.getState().setToolMode('type')
+        toast('Type tool — click the preview to place text exactly there')
+      },
+      'tool-vtype': () => {
+        useEditor.getState().setToolMode('vtype')
+        toast('Vertical type — click the preview; glyphs stack top→bottom (CJK / side captions)')
+      },
+      'tool-shape-rect': () => {
+        useEditor.getState().setToolMode('shape-rect')
+        toast('Rectangle — drag on the preview to size a shape layer')
+      },
+      'tool-shape-ellipse': () => {
+        useEditor.getState().setToolMode('shape-ellipse')
+        toast('Ellipse — drag on the preview to size a shape layer')
+      },
+      'tool-shape-poly': () => {
+        useEditor.getState().setToolMode('shape-poly')
+        toast('Polygon — drag on the preview to size a shape layer')
+      },
+      'tool-draw': () => {
+        useEditor.getState().setToolMode('draw')
+        toast('Free draw — sketch a hand-drawn stroke on the preview')
+      },
+      'tool-insert': () => {
+        useEditor.getState().insertSourceAtPlayhead()
+      },
+      'tool-overlay': () => {
+        useEditor.getState().overlaySourceAtPlayhead()
+      },
+      'tool-fit-fill': () => {
+        useEditor.getState().fitToFillInOut()
+      },
+      'tool-three-point': () => {
+        useEditor.getState().threePointEdit()
+      },
+      'tool-four-point': () => {
+        useEditor.getState().fourPointEdit()
+      },
+      'tool-select-forward': () => {
+        useEditor.getState().selectTrackForward()
+      },
+      'tool-select-backward': () => {
+        useEditor.getState().selectTrackBackward()
+      },
+      'tool-link-av': () => {
+        useEditor.getState().linkSelectedAv()
+      },
+      'tool-duration': () => {
+        openPropsSection('media')
+        toast('Duration tool — set exact seconds in Properties → Media; media clips retime automatically')
+      },
+      'tool-global-fx-mute': () => {
+        useEditor.getState().toggleGlobalFxMute()
+      },
+      'tool-patch-help': () => {
+        toast('Patch targets — click the V/A chips in the track headers; Insert / Overlay write into the patched track')
+      },
+      'tool-rotate': () => {
+        const st = useEditor.getState()
+        if (st.selectedClipIds.length !== 1) toast('Select one clip — the rotation handle rides the selection box')
+        else toast('Rotation — drag the stem handle above the selected clip (snaps at 45°)')
+      },
+      'toggle-linked-selection': () => {
+        const st = useEditor.getState()
+        st.setLinkedSelection(!st.linkedSelection)
+        toast(st.linkedSelection ? 'Linked selection ON — linked audio/video edit as one' : 'Linked selection OFF — clips edit independently')
+      },
       'open-matte-tools': () => {
         openPropsSection('chroma')
         toast('Matte tools — despeckle, solidify and choke/grow sit inside Green Screen')

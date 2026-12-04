@@ -522,6 +522,12 @@ export interface TextStyle {
   gradient?: { from: string; to: string; /** degrees, 0 = left→right, 90 = top→bottom */ angle: number } | null
   /** arc bend −100..100 (0/undefined = flat) — + crowns the line up, − sags it down */
   curve?: number
+  /**
+   * POST-5 — vertical layout: characters stack top→bottom (one glyph per row,
+   * centered) instead of flowing left→right. For CJK titles and side captions.
+   * false/undefined = normal horizontal flow.
+   */
+  vertical?: boolean
 }
 
 export type StickerFamily = 'emoji' | 'shape' | 'social' | 'vlog'
@@ -542,6 +548,12 @@ export interface StickerStyle {
   stroke?: string
   /** stroke width in px — 0 disables outline */
   strokeWidth?: number
+  /**
+   * POST-5 — freehand path (the Free Draw tool): points normalized to the
+   * sticker's size×size box (−1..1 from center, y down). When present the
+   * renderer strokes the polyline instead of the procedural shape.
+   */
+  points?: { x: number; y: number }[]
 }
 
 /** Easing applied from a speed-ramp point to the NEXT point's segment. */
@@ -872,6 +884,12 @@ export interface Clip {
   isCaption?: boolean
   /** compound (nested) container payload — set only when kind is 'nested' */
   nested?: NestedClipData | null
+  /**
+   * POST-5 — linked A/V: a video clip and its detached (or re-linked) audio
+   * share one id here. Linked Selection ON selects/moves them together.
+   * Absent = unlinked (independent edits).
+   */
+  linkId?: string
   /** label color chip on the timeline */
   color: string
 }
@@ -933,6 +951,13 @@ export interface Project {
    * fitted per-channel tone curve (Stephen Hill's fit), not a full IDT/ODT.
    */
   acesMode?: boolean
+  /**
+   * POST-5 — global FX mute: bypasses every PIXEL effect (keys, grades, LUTs,
+   * secondaries, vision FX, overlays, spill/primary corrections) across all
+   * clips at once so you can compare clean output. Geometry (transform, crop,
+   * masks) and compositing (blend, opacity, fades) stay untouched.
+   */
+  globalFxMute?: boolean
   /** colored labeled ruler pins — persists with the project (undoable) */
   markers?: TimelineMarker[]
   createdAt: number

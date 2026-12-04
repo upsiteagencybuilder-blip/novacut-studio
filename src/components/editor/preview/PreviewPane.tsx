@@ -23,8 +23,9 @@ import {
 import { useEditor } from '@/lib/editor/store'
 import { bumpRenderCount } from '@/lib/editor/perf'
 import { estimateClipRect, getEngine, type ClipBounds } from '@/lib/editor/engine'
-import { CANVAS_PRESETS } from '@/lib/editor/constants'
-import { clamp, formatTimecode, projectDuration } from '@/lib/editor/utils'
+import { CANVAS_PRESETS, createStickerClip } from '@/lib/editor/constants'
+import { clamp, formatTimecode, projectDuration, round2 } from '@/lib/editor/utils'
+import { cn as cnClass } from '@/lib/utils'
 import { toast } from 'sonner'
 import { useEngineBridge } from '@/hooks/useEngineBridge'
 import { Button } from '@/components/ui/button'
@@ -37,6 +38,7 @@ import { useLabel } from '@/lib/i18n/labels'
 type DragState =
   | { mode: 'move'; startX: number; startY: number; origX: number; origY: number }
   | { mode: 'scale'; centerX: number; centerY: number; origDist: number; origScale: number }
+  | { mode: 'rotate'; centerX: number; centerY: number; origAngle: number; origRot: number }
 
 /** corner handles: tailwind position classes + resize cursor */
 const CORNER_HANDLES = [
@@ -67,6 +69,9 @@ export function PreviewPane() {
   const toggleMasterMuted = useEditor((s) => s.toggleMasterMuted)
   const setCanvasSize = useEditor((s) => s.setCanvasSize)
   const addTextClip = useEditor((s) => s.addTextClip)
+  const addClip = useEditor((s) => s.addClip)
+  // POST-5 — preview-side tool modes (type / vertical type / shapes / free draw)
+  const toolMode = useEditor((s) => s.toolMode)
   // ---- monitor overlays (guides & grids suite) ----
   const monitorSafe = useEditor((s) => s.monitorSafe)
   const monitorThirds = useEditor((s) => s.monitorThirds)
@@ -91,6 +96,9 @@ export function PreviewPane() {
   const wrapperRef = useRef<HTMLDivElement>(null)
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const dragRef = useRef<DragState | null>(null)
+  // POST-5 — in-progress shape / free-draw capture on the stage
+  const stageToolRef = useRef<{ startX: number; startY: number; points: { x: number; y: number }[] } | null>(null)
+  const [draftRect, setDraftRect] = useState<{ l: number; t: number; w: number; h: number } | null>(null)
 
   /* UX60 Phase 7 (Days 53–54) — the transport timecode is DIRECT-DOM (the
      meter pattern): a store subscription writes the text, so playback no
@@ -421,6 +429,24 @@ export function PreviewPane() {
     e.currentTarget.setPointerCapture(e.pointerId)
   }
 
+  const beginRotate = (e: React.PointerEvent<HTMLDivElement>) => {
+    const wrapper = wrapperRef.current
+    if (!selectedClip || !bounds || !wrapper) return
+    e.preventDefault()
+    e.stopPropagation()
+    const box = wrapper.getBoundingClientRect()
+    const centerX = box.left + (bounds.x / canvasWidth) * box.width
+    const centerY = box.top + (bounds.y / canvasHeight) * box.height
+    dragRef.current = {
+      mode: 'rotate',
+      centerX,
+      centerY,
+      origAngle: Math.atan2(e.clientY - centerY, e.clientX - centerX),
+      origRot: selectedClip.transform.rotation,
+    }
+    e.currentTarget.setPointerCapture(e.pointerId)
+  }
+
   const onDragMove = (e: React.PointerEvent<HTMLDivElement>) => {
     const d = dragRef.current
     const wrapper = wrapperRef.current
@@ -435,6 +461,15 @@ export function PreviewPane() {
         { transform: { x: clamp(d.origX + dx, -1, 1), y: clamp(d.origY + dy, -1, 1) } },
         'move-x'
       )
+    } else if (d.mode === 'rotate') {
+      // POST-5 — rotation tool: drag the top handle around the clip center;
+      // snaps gently to 45° steps within 4° for clean quarter/half turns
+      const ang = Math.atan2(e.clientY - d.centerY, e.clientX - d.centerX)
+      let deg = d.origRot + ((ang - d.origAngle) * 180) / Math.PI
+      const nearest = Math.round(deg / 45) * 45
+      if (Math.abs(deg - nearest) < 4) deg = nearest
+      deg = ((deg + 180) % 360 + 360) % 360 - 180
+      updateClip(selectedClip.id, { transform: { rotation: Math.round(deg * 10) / 10 } }, 'rotate-drag')
     } else {
       const dist = Math.hypot(e.clientX - d.centerX, e.clientY - d.centerY)
       const scale = clamp(d.origScale * (dist / d.origDist), 0.05, 5)
@@ -458,6 +493,118 @@ export function PreviewPane() {
     const y = Math.round((clamp(((e.clientY - box.top) / box.height) * 2 - 1, -1, 1)) * 1000) / 1000
     addTextClip(undefined, { x, y })
     toast('Text placed — style it in Properties')
+  }
+
+  /* ---------- POST-5 — preview-side tool modes ----------
+     type / vtype: one click drops a text clip exactly there (vertical for vtype)
+     shape-rect / shape-ellipse / shape-poly: drag places a shape sticker sized
+       to the drag box (the sticker system is a square size box — the shape
+       fills the larger dimension; the dashed draft shows the real bounds)
+     draw: drag captures a freehand polyline committed as a Free Draw sticker */
+  const stageToolActive =
+    toolMode === 'type' || toolMode === 'vtype' || toolMode === 'shape-rect' || toolMode === 'shape-ellipse' || toolMode === 'shape-poly' || toolMode === 'draw'
+
+  const normStageXY = (clientX: number, clientY: number, box: DOMRect) => ({
+    x: clamp(((clientX - box.left) / box.width) * 2 - 1, -1, 1),
+    y: clamp(((clientY - box.top) / box.height) * 2 - 1, -1, 1),
+  })
+
+  const stageToolDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!stageToolActive || e.button !== 0) return
+    const box = wrapperRef.current?.getBoundingClientRect()
+    if (!box || box.width < 2) return
+    // overlays (selection/guides/compare) keep their own pointers
+    if ((e.target as HTMLElement).closest('[data-nc-selection], [data-nc-guide], [data-nc-compare-handle]')) return
+    e.preventDefault()
+    try {
+      ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
+    } catch {
+      /* synthetic pointers */
+    }
+    const p = normStageXY(e.clientX, e.clientY, box)
+    if (toolMode === 'type' || toolMode === 'vtype') {
+      const x = Math.round(p.x * 1000) / 1000
+      const y = Math.round(p.y * 1000) / 1000
+      if (toolMode === 'vtype') {
+        addTextClip({ id: 'custom', name: 'Vertical Text', preview: '', style: { vertical: true } }, { x, y })
+        toast('Vertical text placed — glyphs stack top→bottom (style in Properties)')
+      } else {
+        addTextClip(undefined, { x, y })
+        toast('Text placed — style it in Properties')
+      }
+      useEditor.getState().setToolMode('select')
+      return
+    }
+    stageToolRef.current = { startX: p.x, startY: p.y, points: [p] }
+    setDraftRect({ l: ((p.x + 1) / 2) * 100, t: ((p.y + 1) / 2) * 100, w: 0, h: 0 })
+  }
+
+  const stageToolMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!stageToolRef.current) return
+    const box = wrapperRef.current?.getBoundingClientRect()
+    if (!box) return
+    const p = normStageXY(e.clientX, e.clientY, box)
+    const s = stageToolRef.current!
+    // every mode trails its points — shapes only read the last one, draw uses all
+    s.points.push(p)
+    const l = ((Math.min(s.startX, p.x) + 1) / 2) * 100
+    const t = ((Math.min(s.startY, p.y) + 1) / 2) * 100
+    setDraftRect({ l, t, w: Math.abs(p.x - s.startX) * 50, h: Math.abs(p.y - s.startY) * 50 })
+  }
+
+  const stageToolUp = () => {
+    const s = stageToolRef.current
+    stageToolRef.current = null
+    setDraftRect(null)
+    if (!s) return
+    const st = useEditor.getState()
+    if (toolMode === 'draw') {
+      if (s.points.length < 3) {
+        toast('Draw a longer stroke — drag across the preview')
+        return
+      }
+      // bbox over the captured points → sticker size box + recentered path
+      const xs = s.points.map((p) => p.x)
+      const ys = s.points.map((p) => p.y)
+      const x0 = Math.min(...xs)
+      const x1 = Math.max(...xs)
+      const y0 = Math.min(...ys)
+      const y1 = Math.max(...ys)
+      const cx = (x0 + x1) / 2
+      const cy = (y0 + y1) / 2
+      const size = Math.max(Math.round(Math.max((x1 - x0) * canvasWidth, (y1 - y0) * canvasHeight)), 32)
+      const half = size / 2
+      const points = s.points.map((p) => ({
+        x: Math.round(((p.x - cx) * canvasWidth) / half * 1000) / 1000,
+        y: Math.round(((p.y - cy) * canvasHeight) / half * 1000) / 1000,
+      }))
+      const clip = createStickerClip(st.project, { family: 'shape', shape: 'scribble' }, undefined, round2(st.currentTime))
+      clip.sticker = { ...clip.sticker!, size, points }
+      clip.transform = { ...clip.transform, x: Math.round(cx * 1000) / 1000, y: Math.round(cy * 1000) / 1000 }
+      clip.name = 'Free Draw'
+      st.addClip(clip, { select: true })
+      toast.success('Free Draw placed — a hand-drawn sticker layer (one shape, not editable bezier points)')
+      st.setToolMode('select')
+      return
+    }
+    // shape stickers — drag box → square size box (larger dimension wins)
+    const shape = toolMode === 'shape-rect' ? 'square' : toolMode === 'shape-ellipse' ? 'circle' : 'pentagon'
+    const cx = (s.startX + (s.points.length > 1 ? s.points[s.points.length - 1].x : s.startX)) / 2
+    const cy = (s.startY + (s.points.length > 1 ? s.points[s.points.length - 1].y : s.startY)) / 2
+    const px = Math.abs((s.points[s.points.length - 1]?.x ?? s.startX) - s.startX) * canvasWidth
+    const py = Math.abs((s.points[s.points.length - 1]?.y ?? s.startY) - s.startY) * canvasHeight
+    if (px < 8 && py < 8) {
+      toast('Drag across the preview to size the shape')
+      return
+    }
+    const size = Math.max(Math.round(Math.max(px, py)), 32)
+    const clip = createStickerClip(st.project, { family: 'shape', shape }, undefined, round2(st.currentTime))
+    clip.sticker = { ...clip.sticker!, size }
+    clip.transform = { ...clip.transform, x: Math.round(cx * 1000) / 1000, y: Math.round(cy * 1000) / 1000 }
+    clip.name = shape === 'square' ? 'Rectangle' : shape === 'circle' ? 'Ellipse' : 'Polygon'
+    st.addClip(clip, { select: true })
+    toast.success(`${clip.name} placed — fill/color in Properties → Sticker`)
+    st.setToolMode('select')
   }
 
   /* -------- transport -------- */
@@ -487,13 +634,36 @@ export function PreviewPane() {
         <div ref={stageRef} className="flex h-full w-full items-center justify-center">
           <div
             ref={wrapperRef}
-            className="nc-stage relative overflow-hidden rounded-lg"
+            className={cnClass(
+              'nc-stage relative overflow-hidden rounded-lg',
+              stageToolActive && (toolMode === 'type' || toolMode === 'vtype') && 'cursor-text',
+              stageToolActive && (toolMode === 'shape-rect' || toolMode === 'shape-ellipse' || toolMode === 'shape-poly' || toolMode === 'draw') && 'cursor-crosshair',
+            )}
             data-nc-tour="preview"
             data-nc-guided="preview"
             style={{ width: fit.w || undefined, height: fit.h || undefined }}
             onDoubleClick={handleStageDoubleClick}
+            onPointerDown={stageToolDown}
+            onPointerMove={stageToolMove}
+            onPointerUp={stageToolUp}
+            onPointerCancel={stageToolUp}
           >
             <canvas ref={canvasRef} role="img" aria-label={l('Program preview — live composite of the timeline at the playhead')} className="block h-full w-full" />
+
+            {/* POST-5 — dashed drag draft while placing a shape / free-draw stroke */}
+            {draftRect && (
+              <div
+                data-nc-tool-draft
+                aria-hidden
+                className="pointer-events-none absolute z-30 border-2 border-dashed border-fuchsia-400 bg-fuchsia-400/10"
+                style={{
+                  left: `${draftRect.l}%`,
+                  top: `${draftRect.t}%`,
+                  width: `${draftRect.w}%`,
+                  height: `${draftRect.h}%`,
+                }}
+              />
+            )}
 
             {/* ---- monitor overlays (guides & grids suite) — purely visual, never intercepts input ---- */}
             {monitorSafe && (
@@ -716,6 +886,25 @@ export function PreviewPane() {
                     onPointerCancel={endDrag}
                   />
                 ))}
+                {/* POST-5 — Rotation Tool: drag this corner knob around the clip
+                    center (45°-snap within 4°). It sits INSIDE the box's top-right
+                    corner so full-frame bounds never clip it against the stage and
+                    it stays clear of the centered context toolbar and the corner
+                    scale handles (very zoomed clips may push it off-stage — the
+                    numeric Rotation slider in Properties stays the fallback) */}
+                <div
+                  data-nc-rotate-handle
+                  role="slider"
+                  aria-label="Rotation handle — drag to rotate the selected clip"
+                  aria-valuemin={-180}
+                  aria-valuemax={180}
+                  aria-valuenow={Math.round(bounds.rotation)}
+                  className="nc-gradient absolute right-1.5 top-1.5 size-4 cursor-grab rounded-full border-2 border-white shadow-md active:cursor-grabbing"
+                  onPointerDown={beginRotate}
+                  onPointerMove={onDragMove}
+                  onPointerUp={endDrag}
+                  onPointerCancel={endDrag}
+                />
               </div>
             )}
 

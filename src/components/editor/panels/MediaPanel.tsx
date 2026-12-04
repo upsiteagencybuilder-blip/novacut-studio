@@ -9,6 +9,7 @@ import {
   AudioLines,
   Check,
   ChevronDown,
+  Crosshair,
   Film,
   Image as ImageIcon,
   ListChecks,
@@ -48,10 +49,12 @@ function AssetCard({
   asset,
   onAdd,
   onDelete,
+  isSource,
 }: {
   asset: MediaAssetRuntime
   onAdd: (id: string) => void
   onDelete: (id: string) => void
+  isSource: boolean
 }) {
   const KindIcon = KIND_ICON[asset.kind]
   const isAudio = asset.kind === 'audio'
@@ -108,6 +111,17 @@ function AssetCard({
           <KindIcon className="size-3 text-white/80" />
         </span>
 
+        {/* POST-5 — SOURCE badge on the asset feeding Insert/Overlay/3-point edits */}
+        {isSource && (
+          <span
+            data-nc-source-badge
+            title="This asset is the active source for Insert / Overlay / Fit-to-Fill"
+            className="nc-gradient absolute bottom-1.5 left-1.5 rounded px-1 py-px text-[8px] font-semibold uppercase tracking-wider text-white shadow"
+          >
+            Source
+          </span>
+        )}
+
         {/* duration badge */}
         {asset.duration > 0 && (
           <span className="absolute bottom-1.5 right-1.5 rounded bg-(--nc-scrim-strong) px-1 text-[9px] tabular-nums text-white/90">
@@ -128,6 +142,33 @@ function AssetCard({
             className="nc-gradient flex h-7 w-7 items-center justify-center rounded-full text-white shadow-md transition hover:scale-110"
           >
             <Plus className="size-3.5" />
+          </button>
+          {/* POST-5 — set as source: this asset feeds Insert / Overlay / 3-point / 4-point edits */}
+          <button
+            type="button"
+            data-nc-set-source
+            title="Set as source — Insert, Overlay and the 3-point family edit from this asset"
+            aria-label={`Set as source — ${asset.name}`}
+            aria-pressed={isSource}
+            onClick={(e) => {
+              e.stopPropagation()
+              const st = useEditor.getState()
+              const next = isSource ? null : asset.id
+              st.setSourceMediaId(next)
+              toast[next ? 'success' : 'info'](
+                next
+                  ? `Source set: ${asset.name} — Insert / Overlay / Fit-to-Fill edit from it`
+                  : 'Source cleared',
+                { duration: 1800 },
+              )
+            }}
+            className={
+              isSource
+                ? 'nc-gradient flex h-7 w-7 items-center justify-center rounded-full text-white shadow-md ring-2 ring-amber-300'
+                : 'flex h-7 w-7 items-center justify-center rounded-full bg-(--nc-scrim-strong) text-white transition hover:bg-amber-500/80'
+            }
+          >
+            <Crosshair className="size-3.5" />
           </button>
           <button
             type="button"
@@ -318,6 +359,8 @@ function QuickStartChecklist() {
 export function MediaPanel() {
   const l = useLabel()
   const media = useEditor((s) => s.media)
+  // POST-5 — the source asset feeding Insert / Overlay / 3-point family
+  const sourceMediaId = useEditor((s) => s.sourceMediaId)
   const importing = useEditor((s) => s.importing)
   const setImporting = useEditor((s) => s.setImporting)
   const addMediaAsset = useEditor((s) => s.addMediaAsset)
@@ -450,7 +493,7 @@ export function MediaPanel() {
       {media.length > 0 ? (
         <div className="grid grid-cols-2 gap-2" onKeyDown={rovingGridKeydown} data-nc-media-grid>
           {media.map((asset) => (
-            <AssetCard key={asset.id} asset={asset} onAdd={addToTimeline} onDelete={handleDelete} />
+            <AssetCard key={asset.id} asset={asset} onAdd={addToTimeline} onDelete={handleDelete} isSource={sourceMediaId === asset.id} />
           ))}
         </div>
       ) : (

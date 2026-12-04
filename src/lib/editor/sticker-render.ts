@@ -42,6 +42,8 @@ export const STICKER_SHAPE_DEFS: StickerDef[] = [
   { id: 'line', name: 'Line', glyph: '➖', family: 'shape', fill: '#00000000', stroke: '#f97316', strokeWidth: 12 },
   { id: 'cross', name: 'Cross', glyph: '✖️', family: 'shape', fill: '#00000000', stroke: '#ef4444', strokeWidth: 14 },
   { id: 'drop', name: 'Pin Drop', glyph: '📍', family: 'shape', fill: '#ef4444', stroke: '#ffffff', strokeWidth: 0 },
+  // POST-5 — Free Draw tool target: the renderer strokes style.points when present
+  { id: 'scribble', name: 'Free Draw', glyph: '✏️', family: 'shape', fill: '#00000000', stroke: '#f97316', strokeWidth: 10 },
 ]
 
 export const STICKER_SOCIAL_DEFS: StickerDef[] = [
@@ -210,6 +212,23 @@ function drawGlyphCentered(ctx: CanvasRenderingContext2D, glyph: string, size: n
 
 function drawShape(ctx: CanvasRenderingContext2D, id: string, style: StickerStyle, s: number) {
   const half = s / 2
+  // POST-5 — freehand path (Free Draw tool): stroke the captured polyline
+  // instead of any procedural shape. Points are −1..1 inside the size box.
+  if (style.points && style.points.length >= 2) {
+    ctx.beginPath()
+    style.points.forEach((p, i) => {
+      const x = p.x * half
+      const y = p.y * half
+      if (i === 0) ctx.moveTo(x, y)
+      else ctx.lineTo(x, y)
+    })
+    ctx.lineCap = 'round'
+    ctx.lineJoin = 'round'
+    ctx.lineWidth = Math.max(2, (style.strokeWidth || 10) * (s / 240))
+    ctx.strokeStyle = style.stroke || style.fill || '#f97316'
+    ctx.stroke()
+    return
+  }
   switch (id) {
     case 'circle':
       ctx.beginPath()
